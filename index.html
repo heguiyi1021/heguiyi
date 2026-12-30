@@ -594,34 +594,6 @@ body.nav-open .nav-mask{display:block}
   .nav-fab svg{width:18px;height:18px}
 }
 
-/* ---------- 一体机密码锁 ---------- */
-.lock-screen{
-  display:none;position:fixed;inset:0;z-index:500;
-  background:linear-gradient(135deg,#0f766e,#0b3b46);align-items:center;justify-content:center;padding:20px;
-}
-.lock-box{
-  width:min(400px,100%);background:#fff;border-radius:22px;padding:26px 24px 22px;
-  box-shadow:0 24px 70px rgba(0,0,0,.32);text-align:center;
-}
-.lock-logo{width:46px;height:46px;margin:0 auto 10px;border-radius:14px;background:var(--brand-soft);display:flex;align-items:center;justify-content:center;color:var(--brand-dark)}
-.lock-logo svg{width:26px;height:26px}
-.lock-title{font-size:20px;font-weight:800;letter-spacing:.5px}
-.lock-sub{font-size:12.5px;color:var(--ink-3);margin:6px 0 16px}
-.lock-input{
-  width:100%;height:54px;text-align:center;font-size:26px;letter-spacing:12px;
-  border:1.5px solid var(--line);border-radius:12px;outline:none;color:var(--ink);
-  background:#fbfcfd;-webkit-user-select:text;user-select:text;
-}
-.lock-input:focus{border-color:var(--brand);box-shadow:0 0 0 3px var(--brand-soft)}
-.lock-keys{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-top:12px}
-.lock-keys button{height:50px;border:1px solid var(--line);border-radius:11px;background:#f8fafc;font-size:19px;font-weight:700;color:var(--ink)}
-.lock-keys button:active{background:var(--brand-soft)}
-.lock-keys .k-ok{background:var(--brand);color:#fff;border-color:var(--brand);font-size:15px}
-.lock-msg{min-height:18px;font-size:12px;color:var(--brand-dark);margin-top:10px;font-weight:600}
-.lock-msg.err{color:#e5484d}
-.lock-tip{display:flex;align-items:center;justify-content:center;gap:6px;font-size:11.5px;color:var(--ink-3);margin-top:6px}
-.lock-tip input{width:15px;height:15px;accent-color:var(--brand)}
-
 /* ---------- 备课 · 学期教学进度表 ---------- */
 .plan-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:11px}
 .plan-meta .field{width:auto;flex:1 1 150px;min-width:0}
@@ -1027,7 +999,7 @@ svg.chart{display:block;width:100%;height:auto}
     flex-direction:row;min-width:0;margin-bottom:1px;
   }
   .tab svg{width:18px;height:18px}
-  #btnRoom,#btnFull,#btnLock,#btnZoom{display:none}
+  #btnRoom,#btnFull,#btnZoom{display:none}
   .modal-box{max-height:92vh}
   .toolbar .field{min-width:0}
   .toolbar #searchInput{flex:1 1 100%}
@@ -1201,9 +1173,6 @@ body.nav-open .tabs{transform:none}
         <svg fill="none" height="20" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="20"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c0 2 2.5 3 6 3s6-1 6-3v-5"/></svg>
       </div>
       <h1><span id="appTitle">教学班工作台</span><small id="todayLabel">加载中…</small></h1>
-      <button class="icon-btn" id="btnLock" title="锁定工作台（教室一体机）">
-        <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24"><rect height="11" rx="2" width="18" x="3" y="11"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-      </button>
       <button class="icon-btn" id="btnRoom" title="大屏模式（教室一体机）">
         <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24"><rect height="13" rx="2" width="20" x="2" y="4"/><path d="M8 21h8M12 17v4"/></svg>
       </button>
@@ -2194,24 +2163,6 @@ body.nav-open .tabs{transform:none}
 </div>
 
 <div id="toast"></div>
-
-<!-- ===== 一体机密码锁 ===== -->
-<div class="lock-screen" id="lockScreen">
-  <div class="lock-box">
-    <div class="lock-logo"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24"><rect height="11" rx="2" width="18" x="3" y="11"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
-    <div class="lock-title">教学班工作台</div>
-    <div class="lock-sub">教室一体机已锁定，请输入密码进入（默认密码 8899）</div>
-    <input autocomplete="off" class="lock-input" id="lockInput" inputmode="numeric" maxlength="4" placeholder="····" type="password">
-    <div class="lock-keys" id="lockKeys">
-      <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
-      <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
-      <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
-      <button data-k="clear">清除</button><button data-k="0">0</button><button class="k-ok" data-k="ok">进入</button>
-    </div>
-    <div class="lock-msg" id="lockMsg"></div>
-    <label class="lock-tip"><input id="lockRemember" type="checkbox"> 在此设备记住（下次免输）</label>
-  </div>
-</div>
 
 <!-- ===== 本地独立数据层：用 localStorage 模拟原云端 database 接口，无需登录或云端 ===== -->
 <script>
@@ -6867,60 +6818,6 @@ body.nav-open .tabs{transform:none}
     applyZoom(true);
   }
 
-  /* ---------- 一体机密码锁 ---------- */
-  var LOCK_CODE = '8899';
-  var LOCK_OK = 'wb_p7_lock_ok';
-  var LOCK_REMEMBER = 'wb_p7_lock_remember';
-
-  function isWideScreen() { return window.innerWidth >= 768; }
-
-  function showLock() {
-    var el = byId('lockScreen');
-    if (el) el.style.display = 'flex';
-    var inp = byId('lockInput');
-    if (inp) { inp.value = ''; setTimeout(function () { try { inp.focus(); } catch (e) {} }, 80); }
-    var msg = byId('lockMsg');
-    if (msg) { msg.textContent = ''; msg.className = 'lock-msg'; }
-  }
-  function hideLock() {
-    var el = byId('lockScreen');
-    if (el) el.style.display = 'none';
-  }
-  function checkLock() {
-    if (!isWideScreen()) { hideLock(); return; }
-    var ok = false;
-    try {
-      ok = sessionStorage.getItem(LOCK_OK) === '1' || localStorage.getItem(LOCK_REMEMBER) === '1';
-    } catch (e) {}
-    if (ok) hideLock(); else showLock();
-  }
-  function doUnlock() {
-    var inp = byId('lockInput');
-    var v = inp ? String(inp.value).trim() : '';
-    var msg = byId('lockMsg');
-    if (v !== LOCK_CODE) {
-      if (msg) { msg.textContent = '密码不对，请重试（4 位数字）'; msg.className = 'lock-msg err'; }
-      if (inp) { inp.value = ''; try { inp.focus(); } catch (e) {} }
-      return;
-    }
-    try {
-      var rm = byId('lockRemember');
-      if (rm && rm.checked) localStorage.setItem(LOCK_REMEMBER, '1');
-      sessionStorage.setItem(LOCK_OK, '1');
-    } catch (e) {}
-    hideLock();
-    toast('已解锁，可以开始操作了');
-  }
-  function lockKey(k) {
-    var inp = byId('lockInput');
-    if (!inp) return;
-    if (k === 'clear') inp.value = '';
-    else if (k === 'ok') { doUnlock(); return; }
-    else if (String(inp.value).length < 4) inp.value += k;
-    try { inp.focus(); } catch (e) {}
-    if (String(inp.value).length === 4) doUnlock();
-  }
-
   function applyRoom(on) {
     state.room = !!on;
     document.body.classList.toggle('room', state.room);
@@ -7529,27 +7426,8 @@ body.nav-open .tabs{transform:none}
     if (byId('gdSubBack')) byId('gdSubBack').addEventListener('click', gdSubHome);
     if (byId('navTop')) byId('navTop').addEventListener('click', function () { window.scrollTo({ top: 0, behavior: 'smooth' }); });
 
-    /* ---- 一体机密码锁 ---- */
-    byId('btnLock').addEventListener('click', function () { showLock(); });
-    byId('lockKeys').addEventListener('click', function (e) {
-      var b = e.target.closest ? e.target.closest('button') : null;
-      if (!b) return;
-      lockKey(b.getAttribute('data-k'));
-    });
-    byId('lockInput').addEventListener('input', function () {
-      this.value = String(this.value).replace(/\D/g, '').slice(0, 4);
-    });
-    byId('lockInput').addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); doUnlock(); }
-    });
     window.addEventListener('resize', function () {
       applyZoom(false);
-      if (!isWideScreen()) hideLock();
-      else {
-        var ok = false;
-        try { ok = sessionStorage.getItem(LOCK_OK) === '1' || localStorage.getItem(LOCK_REMEMBER) === '1'; } catch (e) {}
-        if (!ok) showLock();
-      }
     });
   }
 
@@ -9723,7 +9601,6 @@ body.nav-open .tabs{transform:none}
     state.reason = reasonStore.up;
     renderReasonChips();
     try { if (localStorage.getItem('wb_p7_room') === '1') applyRoom(true); } catch (e) {}
-    checkLock();
     var actTab = document.querySelector('.tab.active');
     updateNavCur(actTab ? actTab.getAttribute('data-view') : 'score');
     startAutoSync();
