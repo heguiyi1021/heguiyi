@@ -2889,3 +2889,3815 @@ body.nav-open .tabs{transform:none}
     db.query({
       databaseId: DATABASE_ID,
       pageSize: 200,
+      startCursor: cursor || undefined
+    }).then(function (res) {
+      acc = acc.concat(res.results || []);
+      var next = res.nextCursor;
+      if (res.hasMore && next && next !== cursor && (res.results || []).length) {
+        pull(next, acc, guard + 1);
+      } else {
+        finishLoad(acc);
+      }
+    }).catch(function (err) {
+      console.error('[database] 数据读取失败', err);
+      setSync('off', '存储异常');
+      refreshAll();
+    });
+  }
+
+  function finishLoad(rows) {
+    state.rows = rows || [];
+    setSync('ok', '已存本机');
+    refreshAll();
+    loadRecs();
+  }
+
+  /* ---------- 成绩记录表读取 ---------- */
+  function loadRecs(cb) {
+    if (!db) {
+      state.recs = [];
+      state.recReady = true;
+      renderRecs();
+      renderScoreRank();
+      renderAnalysis();
+      renderSortOptions();
+      renderGrid();
+      if (cb) cb();
+      return;
+    }
+    pullRecs('', [], 0, cb);
+  }
+
+  function pullRecs(cursor, acc, guard, cb) {
+    if (guard > 30) {
+      state.recs = acc;
+      state.recReady = true;
+      renderRecs();
+      renderScoreRank();
+      renderAnalysis();
+      renderSortOptions();
+      renderGrid();
+      if (cb) cb();
+      return;
+    }
+    db.query({
+      databaseId: DB_GRADE,
+      pageSize: 200,
+      startCursor: cursor || undefined
+    }).then(function (res) {
+      acc = acc.concat(res.results || []);
+      var next = res.nextCursor;
+      if (res.hasMore && next && next !== cursor && (res.results || []).length) {
+        pullRecs(next, acc, guard + 1, cb);
+      } else {
+        state.recs = acc;
+        state.recReady = true;
+        renderRecs();
+        renderScoreRank();
+        renderAnalysis();
+        renderBatch();
+        renderSortOptions();
+        renderGrid();
+        if (typeof gdRenderSyncGrade === 'function') gdRenderSyncGrade();
+        if (cb) cb();
+      }
+    }).catch(function (err) {
+      console.error('[database] 成绩读取失败', err);
+      state.recReady = true;
+      renderRecs();
+      renderScoreRank();
+      renderAnalysis();
+      renderSortOptions();
+      renderGrid();
+      if (cb) cb();
+    });
+  }
+
+  // 单条学生记录落库（积分 + 流水一起写）
+  function pushRecord(row, done) {
+    if (!db) { if (done) done(false); return; }
+    var id = row._id;
+    state.saving = (state.saving || 0) + 1;
+    setSync('busy', '保存中');
+    var props = {};
+    props[F_SCORE] = { number: scoreOf(row) };
+    props[F_FLOW] = { text: JSON.stringify(parseFlow(row)) };
+    db.updateRecord({ databaseId: DATABASE_ID, recordId: id, properties: props })
+      .then(function () {
+        setSync('ok', '已存本机');
+        clearRetry(id);
+        if (done) done(true);
+      })
+      .catch(function (err) {
+        console.error('[database] 保存失败', err);
+        setSync('off', '待补传');
+        queueRetry(row);
+        toast('保存失败，' + studentName(row) + ' 的改动已暂存本机，请检查浏览器存储');
+        if (done) done(false);
+      })
+      .then(function () {
+        state.saving = Math.max(0, (state.saving || 1) - 1);
+      });
+  }
+
+  /* ---------- 未落库改动的本地暂存（防课堂掉网丢分） ---------- */
+  var RETRY_KEY = 'wb_p7_retry';
+
+  function loadRetry() {
+    try {
+      var o = JSON.parse(localStorage.getItem(RETRY_KEY) || '{}');
+      return o && typeof o === 'object' ? o : {};
+    } catch (e) { return {}; }
+  }
+
+  function saveRetry(o) {
+    try { localStorage.setItem(RETRY_KEY, JSON.stringify(o)); } catch (e) {}
+  }
+
+  function queueRetry(row) {
+    var o = loadRetry();
+    o[row._id] = { s: scoreOf(row), f: parseFlow(row) };
+    saveRetry(o);
+  }
+
+  function clearRetry(id) {
+    var o = loadRetry();
+    if (o[id]) { delete o[id]; saveRetry(o); }
+  }
+
+  function flushRetry() {
+    if (!db) return;
+    var o = loadRetry();
+    var ids = Object.keys(o);
+    if (!ids.length) return;
+    function step(k) {
+      if (k >= ids.length) return;
+      var id = ids[k];
+      var item = o[id];
+      db.updateRecord({
+        databaseId: DATABASE_ID,
+        recordId: id,
+        properties: (function () {
+          var p = {};
+          p[F_SCORE] = { number: item.s };
+          p[F_FLOW] = { text: JSON.stringify(item.f || []) };
+          return p;
+        })()
+      }).then(function () {
+        clearRetry(id);
+        step(k + 1);
+      }).catch(function () {
+        // 仍然失败，留待下次
+      });
+    }
+    step(0);
+  }
+
+  function queueSave(row) {
+    var id = row._id;
+    if (state.timers[id]) clearTimeout(state.timers[id]);
+    state.timers[id] = setTimeout(function () {
+      delete state.timers[id];
+      pushRecord(row);
+    }, 350);
+  }
+
+  /* ---------- 渲染层 · 顶栏与今日待办 ---------- */
+  function renderHeader() {
+    var d = new Date();
+    var wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+    txt(byId('todayLabel'), d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 周' + wd);
+  }
+
+  function renderTodo() {
+    var box = byId('todoList');
+    if (!box) return;
+    var items = [];
+
+    // 200 米只对七年级有原始数据，九年级不提示
+    if (state.grade === '七年级') {
+      gradeRows().forEach(function (r) {
+        var v = num(r[F_RUN]);
+        if (v !== null && v > 100) {
+          items.push({
+            cls: 'danger',
+            html: '<b>' + escapeHtml(studentName(r)) + '</b> 200米成绩录成 ' + v + '，疑似小数点错误',
+            btn: '去核对',
+            act: 'fix-run',
+            id: r._id
+          });
+        } else if (v === null) {
+          items.push({
+            cls: 'warn',
+            html: '<b>' + escapeHtml(studentName(r)) + '</b> 还没录入 200 米成绩',
+            btn: '补录',
+            act: 'fix-run',
+            id: r._id
+          });
+        }
+      });
+    }
+
+    var st = classStats();
+    gradeRows().forEach(function (r) {
+      var s = scoreOf(r);
+      if (st.avg > 0 && s < st.avg * 0.55 && items.length < 6) {
+        items.push({
+          cls: 'warn',
+          html: '<b>' + escapeHtml(studentName(r)) + '</b> 积分偏低（' + s + ' 分，年级人均 ' + st.avg + '）建议多鼓励',
+          btn: '+1',
+          act: 'quick1',
+          id: r._id
+        });
+      }
+    });
+
+    var ops = todayOps();
+    if (!items.length && !ops.length) {
+      items.push({ cls: '', html: '今天还没有需要处理的事项，' + state.grade + '状态良好。', btn: '', act: '', id: '' });
+    }
+    if (ops.length) {
+      items.push({
+        cls: '',
+        html: '今日已记录 <b>' + ops.length + '</b> 次加减分，最近：<b>' + escapeHtml(studentName(ops[0].row)) + '</b> ' + (ops[0].e.v > 0 ? '+' : '') + wholePoints(ops[0].e.v) + ' 分',
+        btn: '',
+        act: '',
+        id: ''
+      });
+    }
+
+    var html = '';
+    var shown = Math.min(items.length, 6);
+    for (var i = 0; i < shown; i++) {
+      var it = items[i];
+      html += '<div class="todo-item ' + it.cls + '"><div class="todo-txt">' + it.html + '</div>' +
+        (it.btn ? '<button class="todo-btn" data-act="' + it.act + '" data-id="' + it.id + '">' + it.btn + '</button>' : '') +
+        '</div>';
+    }
+    box.innerHTML = html;
+    txt(byId('todoCount'), items.length ? items.length + ' 项' : '');
+  }
+
+  /* ---------- 渲染层 · 排序下拉（基础项 + 当前年级已录入的成绩项目） ---------- */
+  function renderSortOptions() {
+    var sel = byId('sortSelect');
+    if (!sel) return;
+    var cur = state.sort;
+    var html = '<option value="score">按积分</option>' +
+      '<option value="name">按姓名</option>';
+    // 200米是学生表原始字段，只有七年级有这份数据
+    var hasRun = false;
+    gradeRows().forEach(function (r) { if (num(r[F_RUN]) !== null) hasRun = true; });
+    if (hasRun) html += '<option value="run">按200米</option>';
+
+    // 当前年级已录入的成绩项目（按科目分组，避免七年级/九年级串数据）
+    var names = gradeNames(), seen = {}, groups = { '体育': [], '生物': [] };
+    state.recs.forEach(function (r) {
+      if (!names[String(r[G_STU] || '').trim()]) return;
+      var sub = String(r[G_SUB] || '');
+      var it = String(r[G_ITEM] || '').trim();
+      if (!it) return;
+      if (sub !== '体育' && sub !== '生物') sub = '体育';
+      if (!groups[sub]) groups[sub] = [];
+      if (!seen[it]) { seen[it] = 1; groups[sub].push(it); }
+    });
+    var valid = cur === 'score' || cur === 'name' || (cur === 'run' && hasRun);
+    ['体育', '生物'].forEach(function (sub) {
+      if (!groups[sub] || !groups[sub].length) return;
+      html += '<optgroup label="按' + sub + '成绩">';
+      groups[sub].sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); }).forEach(function (it) {
+        var v = 'g:' + it;
+        if (v === cur) valid = true;
+        html += '<option value="' + escapeHtml(v) + '">按' + escapeHtml(it) + '</option>';
+      });
+      html += '</optgroup>';
+    });
+    if (!valid) { cur = 'score'; state.sort = 'score'; }
+    sel.innerHTML = html;
+    sel.value = cur;
+  }
+
+  /* ---------- 渲染层 · 学生卡片 ---------- */
+  function avatarSvg(g) {
+    if (g === '女') {
+      return '<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">' +
+        '<circle cx="24" cy="24" r="24" fill="#fde8ef"/>' +
+        '<path d="M11 27c0-9 5-15 13-15s13 6 13 15v10H11z" fill="#e8799f"/>' +
+        '<circle cx="24" cy="23" r="11" fill="#ffe0c4"/>' +
+        '<path d="M13 20c1-7 5-10 11-10s10 3 11 10c-3-3-6-4-11-4s-8 1-11 4z" fill="#d4567f"/>' +
+        '<circle cx="12" cy="17" r="3.4" fill="#e8799f"/><circle cx="36" cy="17" r="3.4" fill="#e8799f"/>' +
+        '<circle cx="20" cy="23" r="1.3" fill="#4a3b3b"/><circle cx="28" cy="23" r="1.3" fill="#4a3b3b"/>' +
+        '<path d="M21.5 28q2.5 2 5 0" stroke="#c2526f" stroke-width="1.3" fill="none" stroke-linecap="round"/>' +
+        '<circle cx="16.5" cy="26.5" r="1.8" fill="#ffb3c1" opacity=".7"/><circle cx="31.5" cy="26.5" r="1.8" fill="#ffb3c1" opacity=".7"/>' +
+        '</svg>';
+    }
+    return '<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">' +
+      '<circle cx="24" cy="24" r="24" fill="#e3f0fe"/>' +
+      '<circle cx="24" cy="23" r="11" fill="#ffe0c4"/>' +
+      '<path d="M13 20c0-7 5-11 11-11s11 4 11 11c-3-2-6-3-11-3s-8 1-11 3z" fill="#4a6fa5"/>' +
+      '<circle cx="20" cy="23" r="1.3" fill="#3a3a3a"/><circle cx="28" cy="23" r="1.3" fill="#3a3a3a"/>' +
+      '<path d="M21 28q3 2.4 6 0" stroke="#b06a4a" stroke-width="1.3" fill="none" stroke-linecap="round"/>' +
+      '<circle cx="16.5" cy="26.5" r="1.6" fill="#ffc09f" opacity=".7"/><circle cx="31.5" cy="26.5" r="1.6" fill="#ffc09f" opacity=".7"/>' +
+      '</svg>';
+  }
+
+  function renderGrid() {
+    var grid = byId('studentGrid');
+    if (!grid) return;
+    var list = filteredRows();
+    var tpl = byId('stuTpl');
+    grid.innerHTML = '';
+    if (!list.length) {
+      grid.innerHTML = '<div class="todo-empty" style="grid-column:1/-1">没有匹配的学生</div>';
+    }
+    list.forEach(function (row) {
+      var card = tpl.cloneNode(true);
+      card.removeAttribute('id');
+      card.removeAttribute('hidden');
+      card.setAttribute('data-id', row._id);
+
+      var nameEl = card.querySelector('[data-cell="name"]');
+      var gEl = card.querySelector('[data-cell="gender"]');
+      var sEl = card.querySelector('[data-cell="score"]');
+      var lEl = card.querySelector('[data-cell="last"]');
+
+      nameEl.textContent = studentName(row);
+
+      var g = row[F_GENDER] || '';
+      gEl.textContent = g;
+      gEl.className = 'gtag ' + (g === '男' ? 'm' : g === '女' ? 'f' : '');
+
+      var avEl = card.querySelector('[data-cell="avatar"]');
+      if (avEl) avEl.innerHTML = avatarSvg(g);
+
+      sEl.textContent = scoreOf(row);
+
+      var last = lastOf(row);
+      lEl.textContent = last ? ('最近 ' + (last.v > 0 ? '+' : '') + last.v + ' ' + (last.r || '')) : '暂无记录';
+
+      var rEl = card.querySelector('[data-cell="run200"]');
+      var rv = num(row[F_RUN]);
+      if (rEl) {
+        if (state.sort.indexOf('g:') === 0) {
+          var sitem = state.sort.slice(2);
+          var sv = gradeScoreOf(row, sitem);
+          var slow = itemLowerBetter(sitem);
+          var sunit = '';
+          state.recs.forEach(function (rc) {
+            if (recItemOf(rc) === sitem && rc[G_UNIT]) sunit = String(rc[G_UNIT]);
+          });
+          if (sv === null) rEl.innerHTML = '<i>' + escapeHtml(sitem) + ' 未录</i>';
+          else if (slow && sunit === '秒' && sv >= 60) rEl.innerHTML = escapeHtml(sitem) + ' ' + fmtSec(sv);
+          else rEl.innerHTML = escapeHtml(sitem) + ' ' + sv +
+            (sunit ? '<span style="color:#94a3b8"> ' + escapeHtml(sunit) + '</span>' : '');
+        } else {
+          if (rv === null) rEl.innerHTML = '<i>200米未录</i>';
+          else if (rv > 100) rEl.innerHTML = '<i>成绩待核对</i>';
+          else rEl.innerHTML = rv.toFixed(2) + '″';
+        }
+      }
+      var hiddenMap = { t1111: F_T1111, t1112: F_T1112, t1113: F_T1113, t1114: F_T1114, flow: F_FLOW, note: F_NOTE };
+      for (var hk in hiddenMap) {
+        if (!hiddenMap.hasOwnProperty(hk)) continue;
+        var hEl = card.querySelector('[data-cell="' + hk + '"]');
+        if (hEl) hEl.textContent = row[hiddenMap[hk]] == null ? '' : String(row[hiddenMap[hk]]);
+      }
+
+      grid.appendChild(card);
+    });
+    var addCard = document.createElement('div');
+    addCard.className = 'stu-card';
+    addCard.setAttribute('data-add', '1');
+    addCard.style.alignItems = 'center';
+    addCard.style.justifyContent = 'center';
+    addCard.style.color = '#94a3b8';
+    addCard.style.fontSize = '13px';
+    addCard.style.fontWeight = '600';
+    addCard.innerHTML = '<div style="font-size:22px;line-height:1;margin-bottom:2px">＋</div><div>新增学生</div>';
+    grid.appendChild(addCard);
+    txt(byId('gridCount'), '共 ' + list.length + ' 人' + (gradeRows().length !== list.length ? ' / ' + state.grade + ' ' + gradeRows().length + ' 人' : ''));
+    txt(byId('modeHint'), state.point === 0 ? '未选分值' : (state.point > 0 ? '加分模式 +' : '扣分模式 ') + state.point);
+  }
+
+  /* ---------- 渲染层 · 积分榜 ---------- */
+  function renderStats() {
+    var st = classStats();
+    txt(byId('kTotal'), st.total);
+    txt(byId('kAvg'), st.avg);
+    txt(byId('kMax'), st.max);
+    var kt = byId('kToday');
+    if (kt) kt.innerHTML = todayOps().length + '<span>次</span>';
+  }
+
+  function renderRank() {
+    var box = byId('rankList');
+    if (!box) return;
+    var list = gradeRows().slice().sort(function (a, b) { return scoreOf(b) - scoreOf(a); });
+    if (!list.length) { box.innerHTML = '<div class="todo-empty">暂无数据</div>'; return; }
+    var max = scoreOf(list[0]) || 1;
+    var html = '';
+    list.forEach(function (r, i) {
+      var s = scoreOf(r);
+      var pct = Math.max(6, Math.round(s / max * 100));
+      var cls = i === 0 ? 'top1' : i === 1 ? 'top2' : i === 2 ? 'top3' : '';
+      html += '<div class="rank-row">' +
+        '<div class="rank-no ' + cls + '">' + (i + 1) + '</div>' +
+        '<div class="rank-name">' + escapeHtml(studentName(r)) + '</div>' +
+        '<div class="rank-bar"><i style="width:' + pct + '%"></i></div>' +
+        '<div class="rank-val">' + s + '</div>' +
+        '</div>';
+    });
+    box.innerHTML = html;
+    txt(byId('rankSub'), state.grade + ' 共 ' + list.length + ' 人 · 实时');
+  }
+
+  function renderChart() {
+    var box = byId('chartBox');
+    var panel = byId('chartPanel');
+    // 11.11-11.14 是七年级导入的数据，九年级不显示这块
+    if (panel) panel.style.display = state.grade === '七年级' ? '' : 'none';
+    if (!box) return;
+    if (state.grade !== '七年级') return;
+    var data = dailyTotals();
+    var max = 1;
+    data.forEach(function (d) { if (d.v > max) max = d.v; });
+    var w = 340, h = 168, padL = 8, padB = 30, padT = 18;
+    var innerW = w - padL * 2;
+    var gap = 12;
+    var bw = (innerW - gap * (data.length - 1)) / data.length;
+    var svg = '<svg class="chart" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="xMidYMid meet">';
+    data.forEach(function (d, i) {
+      var bh = Math.max(2, Math.round((d.v / max) * (h - padB - padT)));
+      var x = padL + i * (bw + gap);
+      var y = h - padB - bh;
+      svg += '<rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + bh + '" rx="6" fill="url(#gBar)"/>';
+      svg += '<text x="' + (x + bw / 2) + '" y="' + (y - 6) + '" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">' + d.v + '</text>';
+      svg += '<text x="' + (x + bw / 2) + '" y="' + (h - 10) + '" text-anchor="middle" font-size="11" fill="#94a3b8">' + d.label + '</text>';
+    });
+    svg += '<defs><linearGradient id="gBar" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#3ec9a0"/><stop offset="100%" stop-color="#0f9d76"/></linearGradient></defs>';
+    svg += '</svg>';
+    box.innerHTML = svg;
+  }
+
+  function renderFlow() {
+    var box = byId('flowList');
+    if (!box) return;
+    var all = allOps();
+    var more = byId('flowMore');
+    if (more) {
+      more.style.display = all.length > 12 ? '' : 'none';
+      more.textContent = state.flowAll ? '收起（只看最近 12 条）' : '查看全部 ' + all.length + ' 条流水';
+    }
+    if (!all.length) {
+      box.innerHTML = '<div class="todo-empty">还没有加减分记录</div>';
+      txt(byId('flowSub'), '');
+      if (more) more.style.display = 'none';
+      return;
+    }
+    var ops = state.flowAll ? all : all.slice(0, 12);
+    var undone = {};
+    all.forEach(function (o) { if (o.e.x) undone[o.e.x] = 1; });
+    var html = '';
+    ops.forEach(function (o) {
+      var e = o.e;
+      var t = e.t ? new Date(e.t) : null;
+      var clock = t ? pad(t.getHours()) + ':' + pad(t.getMinutes()) : '';
+      var isToday = e.d === todayStr();
+      var tag = e.x ? '<span class="flow-tag">冲正</span>'
+        : (undone[e.t] ? '<span class="flow-tag">已撤销</span>' : '');
+      html += '<div class="flow-row">' +
+        '<div class="flow-v ' + (e.v > 0 ? 'up' : 'down') + '">' + (e.v > 0 ? '+' : '') + wholePoints(e.v) + '</div>' +
+        '<div class="flow-name">' + escapeHtml(studentName(o.row)) + '</div>' +
+        '<div class="flow-reason">' + tag + escapeHtml(e.r || '课堂表现') + '</div>' +
+        '<div class="flow-reason" style="max-width:60px">' + (isToday ? clock : escapeHtml(e.d || '')) + '</div>' +
+        (e.x || undone[e.t]
+          ? '<button class="flow-undo" disabled title="历史记录保留，不可重复撤销">' +
+            (e.x ? '冲正' : '已撤销') + '</button>'
+          : '<button class="flow-undo" data-undo="' + o.row._id + '" data-t="' + (e.t || 0) + '">撤销</button>') +
+        '</div>';
+    });
+    box.className = state.flowAll ? 'flow-scroll' : '';
+    box.innerHTML = html;
+    txt(byId('flowSub'), state.flowAll ? ('全部 ' + all.length + ' 条')
+      : ('最近 ' + ops.length + ' 条 / 共 ' + all.length));
+  }
+
+  /* ---------- 渲染层 · 体育成绩 ---------- */
+  function renderSport() {
+    var body = byId('runBody');
+    if (!body) return;
+    var list = gradeRows().filter(function (r) { return num(r[F_RUN]) !== null; });
+    list.sort(function (a, b) {
+      var ra = num(a[F_RUN]), rb = num(b[F_RUN]);
+      if (ra > 100) ra = 99999;
+      if (rb > 100) rb = 99999;
+      return ra - rb;
+    });
+    var html = '';
+    list.forEach(function (r) {
+      var v = num(r[F_RUN]);
+      var lv = runLevel(v, r[F_GENDER]);
+      var show = v > 100 ? '待核对' : v.toFixed(2) + '″';
+      var g = r[F_GENDER] || '';
+      html += '<tr data-id="' + r._id + '" data-edit="' + r._id + '">' +
+        '<td>' + escapeHtml(studentName(r)) + '</td>' +
+        '<td><span class="gtag ' + (g === '男' ? 'm' : g === '女' ? 'f' : '') + '">' + escapeHtml(g) + '</span></td>' +
+        '<td class="num" data-cell="run200">' + show + '</td>' +
+        '<td>' + (lv ? '<span class="lvl ' + lv.k + '">' + lv.t + '</span>' : '<span class="lvl d">待核对</span>') + '</td>' +
+        '<td><button class="mini-edit" data-edit="' + r._id + '">录入</button></td>' +
+        '</tr>';
+    });
+    if (!html) html = '<tr><td colspan="5" style="text-align:center;color:#94a3b8">暂无成绩</td></tr>';
+    body.innerHTML = html;
+
+    var boys = list.filter(function (r) { return r[F_GENDER] === '男'; });
+    var girls = list.filter(function (r) { return r[F_GENDER] === '女'; });
+    var avgB = 0, avgG = 0;
+    boys.forEach(function (r) { var v = num(r[F_RUN]); if (v <= 100) avgB += v; });
+    girls.forEach(function (r) { var v = num(r[F_RUN]); if (v <= 100) avgG += v; });
+    var nb = boys.filter(function (r) { return num(r[F_RUN]) <= 100; }).length;
+    var ng = girls.filter(function (r) { return num(r[F_RUN]) <= 100; }).length;
+    txt(byId('runSub'), '有效 ' + (nb + ng) + ' 人 · 男均 ' + (nb ? (avgB / nb).toFixed(2) : '—') + '″ / 女均 ' + (ng ? (avgG / ng).toFixed(2) : '—') + '″');
+  }
+
+  function renderRunChart() {
+    var box = byId('runChartBox');
+    if (!box) return;
+    var levels = ['优秀', '良好', '及格', '待提高'];
+    var boys = [0, 0, 0, 0], girls = [0, 0, 0, 0];
+    gradeRows().forEach(function (r) {
+      var v = num(r[F_RUN]);
+      if (v === null) return;
+      var lv = runLevel(v, r[F_GENDER]);
+      if (!lv) return;
+      var idx = levels.indexOf(lv.t);
+      if (idx < 0) return;
+      if (r[F_GENDER] === '男') boys[idx]++; else girls[idx]++;
+    });
+    var max = 1;
+    boys.concat(girls).forEach(function (v) { if (v > max) max = v; });
+    var w = 340, h = 172, padB = 28, padT = 20;
+    var groupW = w / levels.length;
+    var bw = 18;
+    var svg = '<svg class="chart" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="xMidYMid meet">';
+    levels.forEach(function (lv, i) {
+      var cx = groupW * i + groupW / 2;
+      var bhB = Math.max(2, Math.round(boys[i] / max * (h - padB - padT)));
+      var bhG = Math.max(2, Math.round(girls[i] / max * (h - padB - padT)));
+      svg += '<rect x="' + (cx - bw - 2) + '" y="' + (h - padB - bhB) + '" width="' + bw + '" height="' + bhB + '" rx="4" fill="#2563eb"/>';
+      svg += '<rect x="' + (cx + 2) + '" y="' + (h - padB - bhG) + '" width="' + bw + '" height="' + bhG + '" rx="4" fill="#0f9d76"/>';
+      svg += '<text x="' + (cx - bw / 2 - 2) + '" y="' + (h - padB - bhB - 5) + '" text-anchor="middle" font-size="10" font-weight="700" fill="#2563eb">' + boys[i] + '</text>';
+      svg += '<text x="' + (cx + 2 + bw / 2) + '" y="' + (h - padB - bhG - 5) + '" text-anchor="middle" font-size="10" font-weight="700" fill="#0f9d76">' + girls[i] + '</text>';
+      svg += '<text x="' + cx + '" y="' + (h - 9) + '" text-anchor="middle" font-size="11" fill="#94a3b8">' + lv + '</text>';
+    });
+    svg += '<rect x="6" y="6" width="8" height="8" rx="2" fill="#2563eb"/><text x="19" y="14" font-size="10" fill="#475569">男生</text>';
+    svg += '<rect x="58" y="6" width="8" height="8" rx="2" fill="#0f9d76"/><text x="71" y="14" font-size="10" fill="#475569">女生</text>';
+    svg += '</svg>';
+    box.innerHTML = svg;
+  }
+
+  /* ---------- 知识库（本地保存） ---------- */
+  var KB_KEY = 'wb_p7_kb';
+  var KB_CATS = ['生物教学', '体育教学', '信息技术', '考调备考', '微课题', '其他'];
+  function kbUid() {
+    return 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  function kbDefaults() {
+    return [
+      { id: kbUid(), cat: '生物教学', title: '济南版生物学七年级上册·教材结构', tags: ['教材', '单元'], url: '', desc: '第一单元 奇妙的生命现象：生命特征、探究实践、研究器具、细胞与结构层次。\n第二单元 多彩的生命世界：藻类苔藓蕨类与种子植物、无脊椎与脊椎动物、病毒细菌真菌、生物分类。', date: todayStr() },
+      { id: kbUid(), cat: '体育教学', title: '体考项目与评分标准', tags: ['体考', '评分'], url: '', desc: '800/1000米、实心球、1分钟跳绳、乒乓球。用左侧「体考测试」记录成绩，体考项目测试页可秒表按名次计时。', date: todayStr() },
+      { id: kbUid(), cat: '考调备考', title: '考调专业知识考试资料', tags: ['考调', '备考'], url: '', desc: '汇集近三年小学体育教师考调专业知识考题与复习要点，随收集随补充。', date: todayStr() },
+      { id: kbUid(), cat: '微课题', title: '缓解五六年级学生运动焦虑·研究记录', tags: ['微课题', '运动焦虑'], url: '', desc: '课题《农村小学体育教学中缓解五六年级学生运动焦虑》：实施步骤、观察记录、阶段小结在此累积。', date: todayStr() }
+    ];
+  }
+  function kbNormalize(k) {
+    k = k && typeof k === 'object' ? k : {};
+    var a = k.attach;
+    var att = null;
+    if (a && typeof a === 'object') {
+      var item = Object.prototype.toString.call(a) === '[object Array]' ? a[0] : (a.attachment && Object.prototype.toString.call(a.attachment) === '[object Array]' ? a.attachment[0] : a);
+      if (item && typeof item === 'object') {
+        var mime = String(item.fileType || item.type || '');
+        var kind = String(item.kind || '');
+        if (!kind) kind = mime.indexOf('image/') === 0 ? 'image' : (mime === 'application/pdf' || /\.pdf$/i.test(String(item.name || '')) ? 'pdf' : (/\.(txt|md|csv|json|log)$/i.test(String(item.name || '')) || mime.indexOf('text/') === 0 ? 'text' : 'file'));
+        att = {
+          name: String(item.name || '附件'),
+          type: mime,
+          size: Number(item.fileSize || item.size) || 0,
+          kind: kind,
+          attachmentId: String(item.attachmentId || ''),
+          data: typeof item.data === 'string' ? item.data : '',
+          text: typeof item.text === 'string' ? item.text : ''
+        };
+      }
+    }
+    return {
+      id: (typeof k.id === 'string' && k.id) ? k.id : kbUid(),
+      recId: (typeof k.recId === 'string' && k.recId) ? k.recId : (typeof k._id === 'string' && k._id ? k._id : ''),
+      cat: typeof k.cat === 'string' ? k.cat : KB_CATS[KB_CATS.length - 1],
+      title: typeof k.title === 'string' ? k.title : '未命名资料',
+      tags: Object.prototype.toString.call(k.tags) === '[object Array]' ? k.tags.map(String) : [],
+      url: typeof k.url === 'string' ? k.url : '',
+      desc: typeof k.desc === 'string' ? k.desc : '',
+      date: typeof k.date === 'string' ? k.date : todayStr(),
+      attach: att
+    };
+  }
+  function loadKb() {
+    var arr = null;
+    try { var raw = localStorage.getItem(KB_KEY); if (raw) arr = JSON.parse(raw); } catch (e) {}
+    if (Object.prototype.toString.call(arr) !== '[object Array]') arr = kbDefaults();
+    state.kb = arr.map(kbNormalize);
+    state.kbReady = false;
+    loadKbCloud();
+  }
+  function saveKb() {
+    try { localStorage.setItem(KB_KEY, JSON.stringify(state.kb)); return true; }
+    catch (e) { return false; }
+  }
+  function kbCloudProps(k) {
+    var p = {
+      '标题': { text: k.title || '未命名资料' },
+      '分类': { text: k.cat || KB_CATS[KB_CATS.length - 1] },
+      '标签': { text: (k.tags || []).join(',') },
+      '链接': { text: k.url || '' },
+      '摘要': { text: k.desc || '' },
+      '日期': { text: k.date || todayStr() }
+    };
+    if (k.attach && k.attach.attachmentId) {
+      p['附件'] = { attachment: [{ name: k.attach.name, attachmentId: k.attach.attachmentId, fileType: k.attach.type || '', fileSize: k.attach.size || 0, mediaType: k.attach.kind === 'image' ? 'image' : 'file', kind: k.attach.kind }] };
+    }
+    return p;
+  }
+  function kbFromRecord(r) {
+    var p = (r && r.properties && typeof r.properties === 'object') ? r.properties : (r || {});
+    function tv(n) { var v = p[n]; if (v == null) return ''; if (typeof v === 'string') return v; if (typeof v === 'number') return String(v); return v && typeof v.text === 'string' ? v.text : ''; }
+    var out = {
+      id: String(r._id || r.recordId || tv('标题') || kbUid()),
+      recId: String(r._id || r.recordId || ''),
+      cat: tv('分类') || KB_CATS[KB_CATS.length - 1],
+      title: tv('标题') || '未命名资料',
+      tags: tv('标签').split(/[,，]/).map(function (x) { return x.trim(); }).filter(function (x) { return x; }),
+      url: tv('链接'),
+      desc: tv('摘要'),
+      date: tv('日期') || todayStr()
+    };
+    var av = p['附件'];
+    var list = av && Object.prototype.toString.call(av.attachment) === '[object Array]' ? av.attachment : (av && av.attachment ? [av.attachment] : []);
+    if (list.length) {
+      var a = list[0], mime = String(a.fileType || ''), nm = String(a.name || '附件');
+      var kind = String(a.kind || '');
+      if (!kind) kind = mime.indexOf('image/') === 0 ? 'image' : (mime === 'application/pdf' || /\.pdf$/i.test(nm) ? 'pdf' : (/\.(txt|md|csv|json|log)$/i.test(nm) || mime.indexOf('text/') === 0 ? 'text' : 'file'));
+      out.attach = { name: nm, type: mime, size: Number(a.fileSize) || 0, kind: kind, attachmentId: String(a.attachmentId || ''), data: '', text: '' };
+    }
+    return out;
+  }
+  function loadKbCloud(cb) {
+    if (!db) { state.kbSync = 'off'; state.kbReady = true; renderKb(); if (cb) cb(false); return; }
+    state.kbSync = 'busy';
+    var acc = [];
+    function pull(cursor, guard) {
+      var q = { databaseId: DB_KB, pageSize: 200 };
+      if (cursor) q.startCursor = cursor;
+      db.query(q).then(function (res) {
+        acc = acc.concat(res.results || []);
+        if (res.hasMore && res.nextCursor && res.nextCursor !== cursor && guard < 30 && (res.results || []).length) {
+          pull(res.nextCursor, guard + 1);
+        } else {
+          if (acc.length) {
+            state.kb = acc.map(kbFromRecord);
+            saveKb();
+          }
+          // 不自动写入本机：独立版全部数据存本机 localStorage，无需登录。
+          // 本机旧条目继续作为离线缓存显示，用户再次保存时逐条补传。
+          state.kbSync = 'ok'; state.kbReady = true;
+          renderKb(); if (cb) cb(true);
+        }
+      }).catch(function (err) {
+        console.error('[kb] 本机读取失败', err);
+        state.kbSync = 'off'; state.kbReady = true;
+        renderKb(); if (cb) cb(false);
+      });
+    }
+    pull('', 0);
+  }
+  function migrateKbLocal() {
+    if (!db || !state.kb.length) return;
+    var list = state.kb.slice(0, 100);
+    list.forEach(function (k) {
+      db.addRecord({ databaseId: DB_KB, properties: kbCloudProps(k) }).then(function (r) {
+        if (r && (r.id || r._id)) k.recId = String(r.id || r._id);
+      }).catch(function () {});
+    });
+  }
+  function kbPut(k, done) {
+    saveKb();
+    if (!db) { if (done) done(false); return; }
+    var props = kbCloudProps(k);
+    var req = k.recId
+      ? db.updateRecord({ databaseId: DB_KB, recordId: k.recId, properties: props })
+      : db.addRecord({ databaseId: DB_KB, properties: props });
+    req.then(function (r) {
+      if (!k.recId && r && r.id) k.recId = String(r.id);
+      state.kbSync = 'ok'; saveKb();
+      if (done) done(true);
+    }).catch(function (err) {
+      console.error('[kb] 本机保存失败', err);
+      state.kbSync = 'off';
+      toast('保存失败，资料仍在本机缓存');
+      if (done) done(false);
+    });
+  }
+  function kbDeleteCloud(k, done) {
+    saveKb();
+    if (!db || !k.recId) { if (done) done(false); return; }
+    db.deleteRecord({ databaseId: DB_KB, recordId: k.recId }).then(function () {
+      state.kbSync = 'ok'; if (done) done(true);
+    }).catch(function (err) {
+      console.error('[kb] 本机删除失败', err);
+      state.kbSync = 'off'; if (done) done(false);
+    });
+  }
+  var KB_URL_CACHE = {};
+  function kbResolveUrl(k, cb) {
+    if (!k || !k.attach || !k.attach.attachmentId) { cb(''); return; }
+    var aid = k.attach.attachmentId;
+    if (KB_URL_CACHE[aid]) { cb(KB_URL_CACHE[aid]); return; }
+    if (!db || !db.getPreviewUrl) { cb(''); return; }
+    db.getPreviewUrl({ nodeId: DB_KB, attachmentId: aid }).then(function (r) {
+      var u = r && (r.previewUrl || r.url || r.downloadUrl) || '';
+      if (u) KB_URL_CACHE[aid] = u;
+      cb(u);
+    }).catch(function () { cb(''); });
+  }
+  function kbFillUrls() {
+    var need = state.kb.filter(function (k) { return k.attach && k.attach.attachmentId && !KB_URL_CACHE[k.attach.attachmentId]; });
+    if (!need.length) { renderKb(); return; }
+    var left = need.length;
+    need.forEach(function (k) {
+      kbResolveUrl(k, function () { if (--left <= 0) renderKb(); });
+    });
+  }
+  function kbAttachKind(file) {
+    var n = String(file.name || '').toLowerCase(), t = String(file.type || '').toLowerCase();
+    if (t.indexOf('image/') === 0) return 'image';
+    if (t === 'application/pdf' || /\.pdf$/.test(n)) return 'pdf';
+    if (t.indexOf('text/') === 0 || /\.(txt|md|csv|json|log)$/.test(n)) return 'text';
+    return 'file';
+  }
+  function kbHandleFile(file) {
+    if (!file) return;
+    var kind = kbAttachKind(file);
+    var limit = kind === 'image' ? 15 * 1024 * 1024 : 20 * 1024 * 1024;
+    if (file.size > limit) { toast('文件请选 20MB 以内（图片 15MB 以内）'); return; }
+    var put = function (data, text) {
+      state.kbAttach = { name: file.name || '附件', type: file.type || '', size: file.size, kind: kind, data: data || '', text: text || '', file: file };
+      renderKbAttach();
+      toast('已选择：' + state.kbAttach.name + '，保存后自动传到本机');
+    };
+    if (kind === 'image') {
+      // 本地只生成缩略图供预览；原图文件保留用于本机上传
+      var fr = new FileReader();
+      fr.onload = function () {
+        var im = new Image();
+        im.onload = function () {
+          var sc = Math.min(1, 1600 / im.width, 1600 / im.height);
+          var w = Math.max(1, Math.round(im.width * sc)), h = Math.max(1, Math.round(im.height * sc));
+          var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+          var cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, w, h); cx.drawImage(im, 0, 0, w, h);
+          put(cv.toDataURL('image/jpeg', 0.72), '');
+        };
+        im.onerror = function () { put('', ''); };
+        im.src = String(fr.result);
+      };
+      fr.onerror = function () { put('', ''); };
+      fr.readAsDataURL(file);
+    } else if (kind === 'text') {
+      var fr2 = new FileReader();
+      fr2.onload = function () { put('', String(fr2.result || '').slice(0, 20000)); };
+      fr2.onerror = function () { put('', ''); };
+      fr2.readAsText(file, 'utf-8');
+    } else {
+      put('', '');
+    }
+  }
+  function kbUploadAttach(k, done) {
+    var a = k.attach;
+    if (!a || !a.file || !db) { done(); return; }
+    var file = a.file;
+    db.uploadFile({ nodeId: DB_KB, file: file }).then(function (item) {
+      a.attachmentId = String(item.attachmentId || '');
+      a.type = a.type || String(item.fileType || '');
+      a.size = Number(item.fileSize || a.size) || 0;
+      delete a.file;
+      delete a.data;
+      done();
+    }).catch(function (err) {
+      console.error('[kb] 附件上传失败', err);
+      toast('附件上传失败，资料文字已保存；请检查浏览器存储后重试');
+      done();
+    });
+  }
+  function renderKbAttach() {
+    var box = byId('kbAttachPreview');
+    if (!box) return;
+    var info = byId('kbFileInfo'), a = state.kbAttach;
+    if (info) info.textContent = a ? a.name : '未选择文件';
+    if (!a) { box.className = 'kb-attach-preview'; box.innerHTML = ''; return; }
+    var badge = a.kind === 'image' ? '图片' : (a.kind === 'pdf' ? 'PDF' : (a.kind === 'text' ? '文本' : '文件'));
+    var thumb = a.kind === 'image' && a.data ? '<img src="' + a.data + '" alt="附件预览">' : '<span class="kb-filebadge">' + badge + '</span>';
+    var size = a.size >= 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB';
+    box.className = 'kb-attach-preview on';
+    box.innerHTML = thumb + '<div class="kb-att-txt"><b>' + escapeHtml(a.name) + '</b>' + badge + ' · ' + size + ' · 保存后上传到本机</div>' +
+      '<button type="button" class="kb-mini danger" id="kbAttachClear">移除</button>';
+  }
+  function kbPreview(id) {
+    var k = kbById(id);
+    if (!k || !k.attach) return;
+    var a = k.attach, body = byId('kbViewBody'), title = byId('kbViewTitle');
+    if (title) title.textContent = k.title;
+    if (!body) return;
+    var renderByUrl = function (url) {
+      if (a.kind === 'image') {
+        body.innerHTML = url || a.data ? '<img class="kb-view-img" src="' + (url || a.data) + '" alt="' + escapeHtml(k.title) + '">' : '<div class="kb-empty">预览地址获取失败，请检查浏览器存储</div>';
+      } else if (a.kind === 'text' && a.text) {
+        body.innerHTML = '<pre class="kb-view-text">' + escapeHtml(a.text) + '</pre>';
+      } else if (url) {
+        body.innerHTML = a.kind === 'pdf'
+          ? '<iframe class="kb-view-frame" src="' + url + '" title="' + escapeHtml(k.title) + '"></iframe>'
+          : '<div class="kb-empty">' + escapeHtml(a.name) + ' 已保存在本机，点下方按钮打开或下载。</div><div style="text-align:center"><a class="btn" href="' + url + '" target="_blank" rel="noopener">打开文件</a></div>';
+      } else {
+        body.innerHTML = '<div class="kb-empty">预览地址获取失败，请检查浏览器存储后重试</div>';
+      }
+    };
+    body.innerHTML = '<div class="kb-empty">正在读取本机附件…</div>';
+    var m = byId('kbViewModal'); if (m) m.classList.add('on');
+    if (a.attachmentId) kbResolveUrl(k, renderByUrl); else renderByUrl('');
+  }
+  function kbSendToScreen(id) {
+    var k = kbById(id);
+    if (!k || !k.attach) return;
+    state.boardType = 'kb'; state.boardKbId = k.id;
+    var sel = byId('boardType'); if (sel) sel.value = 'kb';
+    renderBoard(); switchView('board');
+    toast('已送上班级大屏，点「全屏放映」即可展示');
+  }
+  function kbCatClass(cat) {
+    var i = KB_CATS.indexOf(cat);
+    return i === 1 ? 'c2' : (i === 2 ? 'c3' : (i === 3 ? 'c4' : (i === 4 ? 'c5' : (i === 5 ? 't4' : ''))));
+  }
+  function kbById(id) {
+    for (var i = 0; i < state.kb.length; i++) if (state.kb[i].id === id) return state.kb[i];
+    return null;
+  }
+  function kbFiltered() {
+    var kw = state.kbSearch.trim().toLowerCase();
+    return state.kb.filter(function (k) {
+      if (state.kbCat && k.cat !== state.kbCat) return false;
+      if (kw) {
+        var hay = [k.title, k.desc, k.url, (k.tags || []).join(' ')].join(' ').toLowerCase();
+        if (hay.indexOf(kw) === -1) return false;
+      }
+      return true;
+    });
+  }
+  function renderKb() {
+    var cats = byId('kbCats');
+    if (cats) {
+      cats.innerHTML = ['<button type="button" class="kb-cat' + (!state.kbCat ? ' on' : '') + '" data-cat="">全部</button>']
+        .concat(KB_CATS.map(function (c) {
+          return '<button type="button" class="kb-cat' + (state.kbCat === c ? ' on' : '') + '" data-cat="' + escapeHtml(c) + '">' + escapeHtml(c) + '</button>';
+        })).join('');
+    }
+    var cnt = byId('kbCount');
+    if (cnt) cnt.textContent = '共 ' + state.kb.length + ' 条资料';
+    var kbs = byId('kbSync');
+    if (kbs) { kbs.className = 'kb-sync ' + state.kbSync; kbs.textContent = state.kbSync === 'ok' ? '已存本机' : (state.kbSync === 'busy' ? '保存中…' : '待保存'); }
+    var search = byId('kbSearch');
+    if (search && search.value !== state.kbSearch) search.value = state.kbSearch;
+    var stats = byId('kbStats');
+    if (stats) {
+      stats.innerHTML = KB_CATS.map(function (c) {
+        var n = state.kb.filter(function (k) { return k.cat === c; }).length;
+        return '<span class="kb-st">' + escapeHtml(c) + ' <b>' + n + '</b></span>';
+      }).join('');
+    }
+    var grid = byId('kbGrid');
+    if (!grid) return;
+    var rows = kbFiltered();
+    if (!rows.length) {
+      grid.innerHTML = '<div class="kb-empty">' + (state.kb.length ? '没有符合条件的资料' : '知识库还是空的，点「新增资料」开始归档') + '</div>';
+      return;
+    }
+    grid.innerHTML = rows.map(function (k) {
+      var tags = (k.tags || []).map(function (t) {
+        return '<span class="kb-tag">' + escapeHtml(t) + '</span>';
+      }).join('');
+      var safeUrl = /^https?:\/\//i.test(k.url) ? k.url : '';
+      var at = k.attach;
+      var imgUrl = at && at.kind === 'image' ? (at.data || KB_URL_CACHE[at.attachmentId] || '') : '';
+      var thumb = imgUrl ? '<img class="kb-thumb" src="' + imgUrl + '" alt="' + escapeHtml(k.title) + '">' : '';
+      var badge = at ? '<span class="kb-filebadge">' + (at.kind === 'image' ? '图片附件' : at.kind === 'pdf' ? 'PDF 附件' : at.kind === 'text' ? '文本附件' : '文件附件') + '</span>' : '';
+      return '<div class="kb-card" data-id="' + escapeHtml(k.id) + '">' +
+        thumb + '<div class="kb-top"><span class="kb-cattag ' + kbCatClass(k.cat) + '">' + escapeHtml(k.cat) + '</span>' + tags + badge + '</div>' +
+        '<div class="kb-title">' + escapeHtml(k.title) + '</div>' +
+        (k.desc ? '<div class="kb-desc">' + escapeHtml(k.desc) + '</div>' : '') +
+        '<div class="kb-foot"><span class="kb-date">' + escapeHtml(k.date || '') + '</span>' +
+        (safeUrl ? '<button type="button" class="kb-mini pri" data-act="open">打开</button>' : '') +
+        (at ? '<button type="button" class="kb-mini pri" data-act="view">预览</button><button type="button" class="kb-mini pri" data-act="screen">上屏</button>' : '') +
+        '<button type="button" class="kb-mini" data-act="edit">编辑</button>' +
+        '<button type="button" class="kb-mini danger" data-act="del">删除</button>' +
+        '</div></div>';
+    }).join('');
+  }
+  function openKbEdit(id) {
+    var k = id ? kbById(id) : null;
+    state.kbEditId = k ? k.id : '';
+    txt(byId('kbModalTitle'), k ? '编辑资料' : '新增资料');
+    var sel = byId('kbEditCat');
+    if (sel && !sel.options.length) {
+      sel.innerHTML = KB_CATS.map(function (c) { return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>'; }).join('');
+    }
+    sel.value = k ? k.cat : (state.kbCat || KB_CATS[KB_CATS.length - 1]);
+    byId('kbEditTags').value = k ? (k.tags || []).join(',') : '';
+    byId('kbEditTitle').value = k ? (k.title || '') : '';
+    byId('kbEditUrl').value = k ? (k.url || '') : '';
+    byId('kbEditDesc').value = k ? (k.desc || '') : '';
+    state.kbAttach = k && k.attach ? { name: k.attach.name, type: k.attach.type, size: k.attach.size, kind: k.attach.kind, attachmentId: k.attach.attachmentId, data: '', text: k.attach.text || '' } : null;
+    renderKbAttach();
+    byId('kbEditDelete').style.display = k ? '' : 'none';
+    byId('kbModal').classList.add('on');
+  }
+  function closeKbModal() {
+    var m = byId('kbModal');
+    if (m) m.classList.remove('on');
+    state.kbEditId = '';
+  }
+  function saveKbEdit() {
+    var title = byId('kbEditTitle').value.trim();
+    if (!title) { toast('标题不能为空'); return; }
+    var url = byId('kbEditUrl').value.trim();
+    if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url.replace(/^\/+/, '');
+    var data = {
+      cat: byId('kbEditCat').value || KB_CATS[KB_CATS.length - 1],
+      title: title,
+      url: url,
+      tags: byId('kbEditTags').value.split(/[,，]/).map(function (x) { return x.trim(); }).filter(function (x) { return x; }),
+      desc: byId('kbEditDesc').value.trim(),
+      date: todayStr()
+    };
+    if (state.kbAttach) data.attach = state.kbAttach;
+    var k = state.kbEditId ? kbById(state.kbEditId) : null;
+    if (k) { for (var f in data) if (data.hasOwnProperty(f)) k[f] = data[f]; }
+    else { data.id = kbUid(); k = kbNormalize(data); state.kb.unshift(k); }
+    closeKbModal();
+    toast(state.kbEditId ? '正在保存到本机…' : '正在保存到本机…');
+    kbUploadAttach(k, function () { kbPut(k, function () { renderKb(); }); });
+    renderKb();
+  }
+  function deleteKb(id) {
+    var idx = -1;
+    for (var i = 0; i < state.kb.length; i++) if (state.kb[i].id === id) { idx = i; break; }
+    if (idx === -1) return;
+    var k = state.kb.splice(idx, 1)[0];
+    closeKbModal();
+    renderKb();
+    toast('正在删除…');
+    kbDeleteCloud(k, function () { toast('已删除资料'); });
+  }
+  function kbPushCloud() {
+    if (!db) { toast('本机存储异常'); return; }
+    var pending = state.kb.filter(function (k) { return !k.recId; });
+    if (!pending.length) { toast('本机资料已全部保存'); return; }
+    toast('正在保存 ' + pending.length + ' 条到本机…');
+    var left = pending.length, ok = 0;
+    pending.forEach(function (k) {
+      kbPut(k, function (s) { if (s) ok++; if (--left <= 0) { renderKb(); toast('已同步 ' + ok + ' 条到本机'); } });
+    });
+  }
+  function exportKb() {
+    var blob = new Blob([JSON.stringify(state.kb, null, 2)], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = '知识库备份_' + todayStr() + '.json';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    toast('已导出知识库备份');
+  }
+  function importKb(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var arr = JSON.parse(reader.result);
+        if (Object.prototype.toString.call(arr) !== '[object Array]') throw new Error('bad');
+        var add = 0;
+        arr.forEach(function (k) {
+          if (!k || typeof k !== 'object' || !k.title) return;
+          var item = {
+            id: (typeof k.id === 'string' && k.id) ? k.id : kbUid(),
+            cat: KB_CATS.indexOf(k.cat) !== -1 ? k.cat : KB_CATS[KB_CATS.length - 1],
+            title: String(k.title),
+            tags: Object.prototype.toString.call(k.tags) === '[object Array]' ? k.tags.map(String) : [],
+            url: typeof k.url === 'string' ? k.url : '',
+            desc: typeof k.desc === 'string' ? k.desc : '',
+            date: typeof k.date === 'string' ? k.date : todayStr(),
+            attach: (k.attach && typeof k.attach === 'object' && (typeof k.attach.data === 'string' || typeof k.attach.text === 'string')) ? k.attach : null
+          };
+          if (!kbById(item.id)) { state.kb.unshift(item); add++; }
+        });
+        renderKb();
+        toast('已导入 ' + add + ' 条资料');
+        state.kb.slice(0, add).forEach(function (k) { kbPut(k); });
+      } catch (e) { toast('导入失败：文件格式不对'); }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  /* ---------- 题目管理（本地保存） ---------- */
+  var QB_KEY = 'wb_p7_questions';
+  var QB_SUBJECTS = ['七年级生物', '七年级体育', '九年级体育'];
+  var QB_TYPES = ['单选题', '多选题', '判断题', '填空题', '简答题'];
+  var QB_LEVELS = ['基础', '中等', '较难'];
+  function qbUid() {
+    return 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  function loadQb() {
+    var arr = [];
+    try {
+      var raw = localStorage.getItem(QB_KEY);
+      if (raw) arr = JSON.parse(raw);
+    } catch (e) {}
+    if (Object.prototype.toString.call(arr) !== '[object Array]') arr = [];
+    state.qb = arr.map(function (q) {
+      q = q && typeof q === 'object' ? q : {};
+      return {
+        id: (typeof q.id === 'string' && q.id) ? q.id : qbUid(),
+        subject: typeof q.subject === 'string' ? q.subject : QB_SUBJECTS[0],
+        type: typeof q.type === 'string' ? q.type : QB_TYPES[0],
+        level: QB_LEVELS.indexOf(q.level) !== -1 ? q.level : '基础',
+        point: typeof q.point === 'string' ? q.point : '',
+        stem: typeof q.stem === 'string' ? q.stem : '',
+        opts: Object.prototype.toString.call(q.opts) === '[object Array]' ? q.opts.map(String) : [],
+        answer: typeof q.answer === 'string' ? q.answer : '',
+        used: !!q.used,
+        analysis: typeof q.analysis === 'string' ? q.analysis : '',
+        date: typeof q.date === 'string' ? q.date : ''
+      };
+    });
+  }
+  function saveQb() {
+    try { localStorage.setItem(QB_KEY, JSON.stringify(state.qb)); } catch (e) {}
+  }
+  function qbById(id) {
+    for (var i = 0; i < state.qb.length; i++) if (state.qb[i].id === id) return state.qb[i];
+    return null;
+  }
+  function qbFillSelects() {
+    function fill(id, list, cur, allLabel) {
+      var el = byId(id);
+      if (!el) return;
+      el.innerHTML = '<option value="">' + allLabel + '</option>' + list.map(function (x) {
+        return '<option value="' + escapeHtml(x) + '">' + escapeHtml(x) + '</option>';
+      }).join('');
+      el.value = cur || '';
+    }
+    fill('qbSubject', QB_SUBJECTS, state.qbSubject, '全部科目');
+    fill('qbType', QB_TYPES, state.qbType, '全部题型');
+    fill('qbLevel', QB_LEVELS, state.qbLevel, '全部难度');
+    var es = byId('qbEditSubject');
+    if (es) es.innerHTML = QB_SUBJECTS.map(function (x) { return '<option value="' + escapeHtml(x) + '">' + escapeHtml(x) + '</option>'; }).join('');
+    var et = byId('qbEditType');
+    if (et) et.innerHTML = QB_TYPES.map(function (x) { return '<option value="' + escapeHtml(x) + '">' + escapeHtml(x) + '</option>'; }).join('');
+  }
+  function qbFiltered() {
+    var s = state.qbSubject, t = state.qbType, lv = state.qbLevel;
+    var kw = state.qbSearch.trim().toLowerCase();
+    return state.qb.filter(function (q) {
+      if (s && q.subject !== s) return false;
+      if (t && q.type !== t) return false;
+      if (lv && q.level !== lv) return false;
+      if (kw) {
+        var hay = [q.stem, q.answer, q.point, q.analysis, (q.opts || []).join(' ')].join(' ').toLowerCase();
+        if (hay.indexOf(kw) === -1) return false;
+      }
+      return true;
+    });
+  }
+  function renderQb() {
+    qbFillSelects();
+    var cnt = byId('qbCount');
+    if (cnt) cnt.textContent = '共 ' + state.qb.length + ' 道题';
+    var stats = byId('qbStats');
+    if (stats) {
+      var parts = QB_SUBJECTS.map(function (sub) {
+        var n = state.qb.filter(function (q) { return q.subject === sub; }).length;
+        return '<span class="qb-st">' + escapeHtml(sub) + ' <b>' + n + '</b> 题</span>';
+      });
+      stats.innerHTML = parts.join('');
+    }
+    var list = byId('qbList');
+    if (!list) return;
+    var rows = qbFiltered();
+    if (!rows.length) {
+      list.innerHTML = '<div class="qb-empty">' + (state.qb.length ? '没有符合条件的题目' : '题库还是空的，点「新增题目」开始录题') + '</div>';
+      return;
+    }
+    list.innerHTML = rows.map(function (q) {
+      var sel = state.qbSel.indexOf(q.id) !== -1;
+      var tc = (q.type === '多选题' || q.type === '判断题') ? 't2' : (q.type === '填空题' ? 't3' : (q.type === '简答题' ? 't4' : ''));
+      var lc = q.level === '较难' ? 't4' : (q.level === '中等' ? 't3' : '');
+      var opts = (q.opts || []).map(function (o) {
+        return '<div class="qb-opt">' + escapeHtml(o) + '</div>';
+      }).join('');
+      return '<div class="qb-item' + (sel ? ' sel' : '') + '" data-id="' + escapeHtml(q.id) + '">' +
+        '<div class="qb-top">' +
+        '<button type="button" class="qb-check' + (sel ? ' on' : '') + '" data-act="sel">✓</button>' +
+        '<span class="qb-tag ' + tc + '">' + escapeHtml(q.type) + '</span>' +
+        '<span class="qb-tag ' + lc + '">' + escapeHtml(q.level) + '</span>' +
+        '<span class="qb-tag t4">' + escapeHtml(q.subject) + '</span>' +
+        (q.point ? '<span class="qb-tag t4">' + escapeHtml(q.point) + '</span>' : '') +
+        (q.used ? '<span class="qb-tag t4">已用过</span>' : '') +
+        '</div>' +
+        '<div class="qb-stem">' + escapeHtml(q.stem || '') + '</div>' +
+        (opts ? '<div class="qb-opts">' + opts + '</div>' : '') +
+        (q.answer ? '<div class="qb-ans">答案：' + escapeHtml(q.answer) + '</div>' : '') +
+        (q.analysis ? '<div class="qb-ana">解析：' + escapeHtml(q.analysis) + '</div>' : '') +
+        '<div class="qb-foot"><span class="qb-meta">' + escapeHtml(q.point || '未分类') + ' · ' + escapeHtml(q.level) + '</span>' +
+        '<button type="button" class="qb-mini" data-act="edit">编辑</button>' +
+        '<button type="button" class="qb-mini danger" data-act="del">删除</button>' +
+        '</div></div>';
+    }).join('');
+  }
+  function openQbEdit(id) {
+    var q = id ? qbById(id) : null;
+    state.qbEditId = q ? q.id : '';
+    txt(byId('qbModalTitle'), q ? '编辑题目' : '新增题目');
+    byId('qbEditSubject').value = q ? q.subject : (state.qbSubject || QB_SUBJECTS[0]);
+    byId('qbEditType').value = q ? q.type : (state.qbType || QB_TYPES[0]);
+    byId('qbEditLevel').value = q ? q.level : '基础';
+    byId('qbEditPoint').value = q ? (q.point || '') : '';
+    byId('qbEditStem').value = q ? (q.stem || '') : '';
+    byId('qbEditOpts').value = q ? (q.opts || []).join('\n') : '';
+    byId('qbEditAnswer').value = q ? (q.answer || '') : '';
+    byId('qbEditUsed').value = q && q.used ? '1' : '0';
+    byId('qbEditAnalysis').value = q ? (q.analysis || '') : '';
+    byId('qbEditDelete').style.display = q ? '' : 'none';
+    byId('qbModal').classList.add('on');
+  }
+  function closeQbModal() {
+    var m = byId('qbModal');
+    if (m) m.classList.remove('on');
+    state.qbEditId = '';
+  }
+  function saveQbEdit() {
+    var stem = byId('qbEditStem').value.trim();
+    if (!stem) { toast('题干不能为空'); return; }
+    var opts = byId('qbEditOpts').value.split('\n').map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+    var data = {
+      subject: byId('qbEditSubject').value || QB_SUBJECTS[0],
+      type: byId('qbEditType').value || QB_TYPES[0],
+      level: byId('qbEditLevel').value || '基础',
+      point: byId('qbEditPoint').value.trim(),
+      stem: stem,
+      opts: opts,
+      answer: byId('qbEditAnswer').value.trim(),
+      used: byId('qbEditUsed').value === '1',
+      analysis: byId('qbEditAnalysis').value.trim(),
+      date: todayStr()
+    };
+    if (state.qbEditId) {
+      var q = qbById(state.qbEditId);
+      if (q) { for (var k in data) if (data.hasOwnProperty(k)) q[k] = data[k]; }
+      toast('已更新题目');
+    } else {
+      data.id = qbUid();
+      state.qb.unshift(data);
+      toast('已添加题目');
+    }
+    saveQb();
+    closeQbModal();
+    renderQb();
+  }
+  function deleteQb(id) {
+    var idx = -1;
+    for (var i = 0; i < state.qb.length; i++) if (state.qb[i].id === id) { idx = i; break; }
+    if (idx === -1) return;
+    state.qb.splice(idx, 1);
+    var si = state.qbSel.indexOf(id);
+    if (si !== -1) state.qbSel.splice(si, 1);
+    saveQb();
+    closeQbModal();
+    renderQb();
+    toast('已删除题目');
+  }
+  function buildPaper() {
+    var picked = state.qbSel.map(qbById).filter(function (q) { return !!q; });
+    if (!picked.length) { toast('请先勾选题目'); return; }
+    var lines = [state.planTerm + ' · 自编试卷', '共 ' + picked.length + ' 题　生成日期：' + todayStr(), ''];
+    picked.forEach(function (q, i) {
+      lines.push((i + 1) + '.【' + q.type + '·' + q.level + '】' + q.stem);
+      (q.opts || []).forEach(function (o) { lines.push('   ' + o); });
+      lines.push('   答案：' + (q.answer || '—'));
+      if (q.analysis) lines.push('   解析：' + q.analysis);
+      lines.push('');
+    });
+    state.qbPaperText = lines.join('\n');
+    txt(byId('qbPaper'), state.qbPaperText);
+    txt(byId('qbPaperInfo'), '已生成 ' + picked.length + ' 题');
+    toast('试卷已生成');
+  }
+  function exportQb() {
+    var blob = new Blob([JSON.stringify(state.qb, null, 2)], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = '题目备份_' + todayStr() + '.json';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    toast('已导出题库备份');
+  }
+  function importQb(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var arr = JSON.parse(reader.result);
+        if (Object.prototype.toString.call(arr) !== '[object Array]') throw new Error('bad');
+        var add = 0;
+        arr.forEach(function (q) {
+          if (!q || typeof q !== 'object' || !q.stem) return;
+          var item = {
+            id: (typeof q.id === 'string' && q.id) ? q.id : qbUid(),
+            subject: QB_SUBJECTS.indexOf(q.subject) !== -1 ? q.subject : QB_SUBJECTS[0],
+            type: QB_TYPES.indexOf(q.type) !== -1 ? q.type : QB_TYPES[0],
+            level: QB_LEVELS.indexOf(q.level) !== -1 ? q.level : '基础',
+            point: String(q.point || ''),
+            stem: String(q.stem),
+            opts: Object.prototype.toString.call(q.opts) === '[object Array]' ? q.opts.map(String) : [],
+            answer: String(q.answer || ''),
+            used: !!q.used,
+            analysis: String(q.analysis || ''),
+            date: typeof q.date === 'string' ? q.date : todayStr()
+          };
+          if (!qbById(item.id)) { state.qb.unshift(item); add++; }
+        });
+        saveQb();
+        renderQb();
+        toast('已导入 ' + add + ' 道题');
+      } catch (e) { toast('导入失败：文件格式不对'); }
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  /* ---------- 备课：学期教学进度表（本地保存） ---------- */
+  var PLAN_KEY = 'wb_p7_plan';
+  var PLAN_LINES = [
+    { id: 'bio7', name: '七年级生物', color: '#0f9d76' },
+    { id: 'pe7', name: '七年级体育', color: '#e0a636' },
+    { id: 'pe9', name: '九年级体育', color: '#4f46e5' }
+  ];
+  var PLAN_TPL = {
+    bio7: [
+      '第一单元 认识生物：生物的基本特征', '科学探究的基本方法；显微镜的使用',
+      '细胞的结构与功能', '细胞的生活；细胞分裂与分化', '生物体的结构层次',
+      '第一单元复习与单元检测', '第二单元 生物圈中的绿色植物：藻类、苔藓、蕨类',
+      '种子植物；绿色开花植物的一生', '绿色植物的光合作用', '绿色植物的呼吸作用与蒸腾作用',
+      '期中复习与检测', '绿色植物在生物圈中的作用', '第二单元 动物类群：无脊椎动物',
+      '脊椎动物：鱼类、两栖类', '脊椎动物：爬行类、鸟类、哺乳类', '动物的运动与行为',
+      '细菌、真菌与病毒', '生物的分类', '期末综合复习', '期末检测与讲评'
+    ],
+    pe7: [
+      '课堂常规、队列队形与安全教育', '50米跑技术：起跑与加速', '50米跑练习与测试',
+      '立定跳远技术', '立定跳远练习与测试', '坐位体前屈与柔韧素质',
+      '1分钟跳绳技术', '跳绳练习与测试', '800/1000米耐力跑基础', '期中体能测试与讲评',
+      '篮球运球基础', '排球垫球基础', '实心球技术', '实心球练习与测试',
+      '200米跑与速度素质', '力量与灵敏素质练习', '体测项目综合复习', '期末体育测试',
+      '成绩整理与讲评', '学期总结与假期锻炼安排'
+    ],
+    pe9: [
+      '课堂常规与中考体育项目介绍', '800/1000米耐力训练（一）', '800/1000米耐力训练（二）',
+      '800/1000米测试与讲评', '立定跳远技术强化', '实心球技术（一）：持球与预备',
+      '实心球技术（二）：发力与出手', '实心球测试与讲评', '1分钟跳绳技术强化',
+      '期中体考模拟测试', '跳绳速度与耐力训练', '篮球运球 / 排球垫球专项',
+      '乒乓球专项训练', '体考弱项分层辅导', '中考体育全真模拟（一）',
+      '中考体育全真模拟（二）', '考前调整与心理辅导', '体考注意事项与热身方案',
+      '机动与个别辅导', '学期总结'
+    ]
+  };
+  function planDefaultCells(weeks) {
+    var cells = {};
+    PLAN_LINES.forEach(function (L) {
+      var tpl = PLAN_TPL[L.id] || [];
+      var arr = [];
+      for (var i = 0; i < weeks; i++) {
+        arr.push({ t: tpl[i] || '', h: '', d: false });
+      }
+      cells[L.id] = arr;
+    });
+    return cells;
+  }
+  function loadPlan() {
+    var p = null;
+    try {
+      var raw = localStorage.getItem(PLAN_KEY);
+      if (raw) p = JSON.parse(raw);
+    } catch (e) {}
+    if (!p || typeof p !== 'object') p = {};
+    var w = parseInt(p.weeks, 10);
+    state.planWeeks = (w >= 16 && w <= 22) ? w : 20;
+    state.planTerm = typeof p.term === 'string' && p.term.trim() ? p.term : '2026—2027学年 第一学期';
+    var saved = p.cells && typeof p.cells === 'object' ? p.cells : null;
+    var defaults = planDefaultCells(state.planWeeks);
+    state.planCells = {};
+    PLAN_LINES.forEach(function (L) {
+      var src = (saved && Array.isArray(saved[L.id])) ? saved[L.id] : defaults[L.id];
+      var arr = [];
+      for (var i = 0; i < state.planWeeks; i++) {
+        var c = src[i] && typeof src[i] === 'object' ? src[i] : {};
+        arr.push({
+          t: typeof c.t === 'string' ? c.t : '',
+          h: typeof c.h === 'string' ? c.h : '',
+          d: !!c.d
+        });
+      }
+      state.planCells[L.id] = arr;
+    });
+  }
+  function savePlan() {
+    try {
+      localStorage.setItem(PLAN_KEY, JSON.stringify({
+        term: state.planTerm, weeks: state.planWeeks, cells: state.planCells
+      }));
+    } catch (e) {}
+  }
+  function planResize(n) {
+    var old = state.planCells;
+    state.planWeeks = n;
+    var fresh = planDefaultCells(n);
+    PLAN_LINES.forEach(function (L) {
+      var prev = Array.isArray(old[L.id]) ? old[L.id] : [];
+      for (var i = 0; i < n; i++) {
+        if (prev[i]) fresh[L.id][i] = { t: prev[i].t || '', h: prev[i].h || '', d: !!prev[i].d };
+      }
+    });
+    state.planCells = fresh;
+    savePlan();
+    renderPlan();
+    toast('已调整为 ' + n + ' 周');
+  }
+  function renderPlan() {
+    var termEl = byId('planTerm');
+    if (termEl && termEl.value !== state.planTerm) termEl.value = state.planTerm;
+    var wSel = byId('planWeeks');
+    if (wSel && wSel.value !== String(state.planWeeks)) wSel.value = String(state.planWeeks);
+    var legend = byId('planLegend');
+    if (legend) {
+      legend.innerHTML = PLAN_LINES.map(function (L) {
+        return '<span class="plan-lg"><i style="background:' + L.color + '"></i>' + escapeHtml(L.name) + '</span>';
+      }).join('');
+    }
+    var table = byId('planTable');
+    if (table) {
+      var html = '<thead><tr><th class="plan-wk">周次</th>';
+      PLAN_LINES.forEach(function (L) {
+        html += '<th>' + escapeHtml(L.name) + '</th>';
+      });
+      html += '</tr></thead><tbody>';
+      for (var i = 0; i < state.planWeeks; i++) {
+        html += '<tr><td class="plan-wk">' + (i + 1) + '</td>';
+        PLAN_LINES.forEach(function (L) {
+          var arr = state.planCells[L.id] || [];
+          var c = arr[i] || { t: '', h: '', d: false };
+          html += '<td class="plan-cell' + (c.d ? ' done' : '') + '" data-line="' + L.id + '" data-w="' + i + '">' +
+            '<div class="pc-t' + (c.t ? '' : ' pc-x') + '">' + escapeHtml(c.t || '点此填写') + '</div>' +
+            '<div class="pc-meta">' +
+            (c.h ? '<span class="pc-h">' + escapeHtml(c.h) + '课时</span>' : '') +
+            '<button type="button" class="pc-ok' + (c.d ? ' on' : '') + '" data-ok="1" title="标记完成">✓</button>' +
+            '</div></td>';
+        });
+        html += '</tr>';
+      }
+      html += '</tbody>';
+      table.innerHTML = html;
+    }
+    var sum = byId('planSummary');
+    if (sum) {
+      sum.innerHTML = PLAN_LINES.map(function (L) {
+        var arr = state.planCells[L.id] || [];
+        var done = arr.filter(function (c) { return c && c.d; }).length;
+        var filled = arr.filter(function (c) { return c && c.t; }).length;
+        return '<span>' + escapeHtml(L.name) + '：已排 <b>' + filled + '/' + state.planWeeks + '</b> 周 · 完成 <b>' + done + '</b> 周</span>';
+      }).join('');
+    }
+  }
+  function openPlanCell(line, i) {
+    var arr = state.planCells[line] || [];
+    var c = arr[i];
+    if (!c) return;
+    state.planEdit = { line: line, i: i };
+    var L = PLAN_LINES.filter(function (x) { return x.id === line; })[0];
+    txt(byId('planModalTitle'), (L ? L.name : '') + ' · 第 ' + (i + 1) + ' 周');
+    byId('planCellText').value = c.t || '';
+    byId('planCellHours').value = c.h || '';
+    byId('planCellDone').value = c.d ? '1' : '0';
+    byId('planModal').classList.add('on');
+  }
+  function closePlanModal() {
+    var m = byId('planModal');
+    if (m) m.classList.remove('on');
+    state.planEdit = null;
+  }
+  function savePlanCell() {
+    var e = state.planEdit;
+    if (!e) return;
+    var arr = state.planCells[e.line];
+    if (!arr || !arr[e.i]) { closePlanModal(); return; }
+    arr[e.i] = {
+      t: byId('planCellText').value.trim(),
+      h: byId('planCellHours').value.trim(),
+      d: byId('planCellDone').value === '1'
+    };
+    savePlan();
+    closePlanModal();
+    renderPlan();
+    toast('已保存');
+  }
+  function exportPlanCsv() {
+    var rows = [['周次'].concat(PLAN_LINES.map(function (L) { return L.name; }))];
+    for (var i = 0; i < state.planWeeks; i++) {
+      var row = [String(i + 1)];
+      PLAN_LINES.forEach(function (L) {
+        var c = (state.planCells[L.id] || [])[i] || {};
+        row.push((c.t || '') + (c.h ? '（' + c.h + '课时）' : '') + (c.d ? ' [已完成]' : ''));
+      });
+      rows.push(row);
+    }
+    var csv = '\ufeff' + rows.map(function (r) {
+      return r.map(function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; }).join(',');
+    }).join('\r\n');
+    var url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = state.planTerm + '_教学进度表.csv';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    toast('已导出进度表');
+  }
+
+  /* ---------- AI 助手：模板渲染与一键复制 ---------- */
+  function aiCurrent() {
+    for (var i = 0; i < AI_TEMPLATES.length; i++) {
+      if (AI_TEMPLATES[i].id === state.aiTpl) return AI_TEMPLATES[i];
+    }
+    return null;
+  }
+  function aiAutoVal(k, tpl) {
+    if (k === 'grade') return state.grade;
+    if (k === 'count') return gradeRows().length;
+    if (k === 'date') return todayStr();
+    if (k === 'subject') return (tpl && tpl.subject) || '通用';
+    return '';
+  }
+  function aiBuildPrompt(tpl) {
+    if (!tpl) return '';
+    return tpl.prompt.replace(/\{\{(\w+)\}\}/g, function (m, k) {
+      var def = AI_VAR_DEF[k] || { label: k };
+      if (def.auto) return aiAutoVal(k, tpl);
+      var v = state.aiVarVals[k];
+      return v && String(v).trim() ? String(v).trim() : '【请填写' + def.label + '】';
+    });
+  }
+  function aiCopyText(text, okMsg) {
+    function done() { toast(okMsg || '已复制，粘贴到 AI 工具即可'); }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      try { ta.select(); ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+      if (ok) done(); else toast('复制失败，请长按预览文字手动复制');
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        navigator.clipboard.writeText(text).then(done).catch(fallback);
+        return;
+      } catch (e) {}
+    }
+    fallback();
+  }
+  function renderAIFilters() {
+    var box = byId('aiCats');
+    if (!box) return;
+    box.innerHTML = AI_CATS.map(function (c) {
+      return '<button type="button" class="chip' + (state.aiCat === c ? ' on' : '') +
+        '" data-cat="' + escapeHtml(c) + '">' + escapeHtml(c) + '</button>';
+    }).join('');
+  }
+  function renderAITemplates() {
+    var box = byId('aiTplList');
+    if (!box) return;
+    var list = AI_TEMPLATES.filter(function (t) {
+      return state.aiCat === '全部' || t.cat === state.aiCat;
+    });
+    box.innerHTML = list.map(function (t) {
+      var tagCls = t.subject === '生物' ? 'bio' : (t.subject === '通用' ? 'all' : '');
+      return '<div class="ai-tpl' + (state.aiTpl === t.id ? ' on' : '') + '" data-tpl="' + escapeHtml(t.id) + '">' +
+        '<div class="ai-tpl-h"><span class="ai-tpl-t">' + escapeHtml(t.title) + '</span>' +
+        '<span class="ai-tag ' + tagCls + '">' + escapeHtml(t.subject) + '</span></div>' +
+        '<div class="ai-tpl-d">' + escapeHtml(t.desc) + '</div>' +
+        '<div class="ai-tpl-ops">' +
+        '<button type="button" class="ai-mini" data-act="sel">选用</button>' +
+        '<button type="button" class="ai-mini pri" data-act="copy">一键复制</button>' +
+        '</div></div>';
+    }).join('');
+  }
+  function renderAIVars() {
+    var box = byId('aiVars');
+    if (!box) return;
+    var t = aiCurrent();
+    if (!t || !t.vars.length) {
+      box.innerHTML = '<p class="hint" style="margin:0">请先在上方选一个提示词模板。</p>';
+      return;
+    }
+    box.innerHTML = t.vars.map(function (k) {
+      var d = AI_VAR_DEF[k] || { label: k };
+      var val = d.auto ? aiAutoVal(k, t) : (state.aiVarVals[k] || '');
+      return '<div><span class="ai-var-l">' + escapeHtml(d.label) + (d.auto ? '<em>自动</em>' : '') + '</span>' +
+        '<input class="ai-var-i' + (d.auto ? ' auto' : '') + '" data-var="' + escapeHtml(k) + '"' +
+        (d.auto ? ' readonly' : '') + ' value="' + escapeHtml(val) + '"' +
+        (d.auto ? '' : ' placeholder="' + escapeHtml(d.ph || '') + '"') + '></div>';
+    }).join('');
+  }
+  function renderAIPreview() {
+    var ta = byId('aiPreview');
+    if (!ta) return;
+    var t = aiCurrent();
+    ta.value = t ? aiBuildPrompt(t) : '请先在上方选一个提示词模板。';
+  }
+  function aiSyncAutoInputs() {
+    var t = aiCurrent();
+    var box = byId('aiVars');
+    if (!t || !box) return;
+    var ins = box.querySelectorAll('.ai-var-i.auto');
+    for (var i = 0; i < ins.length; i++) {
+      var k = ins[i].getAttribute('data-var');
+      if (k) ins[i].value = aiAutoVal(k, t);
+    }
+  }
+  function selectAITemplate(id) {
+    state.aiTpl = id;
+    state.aiVarVals = {};
+    var t = aiCurrent();
+    renderAITemplates();
+    renderAIVars();
+    renderAIPreview();
+    txt(byId('aiCurName'), t ? t.title : '未选择模板');
+  }
+  function initAI() {
+    renderAIFilters();
+    renderAITemplates();
+    var first = AI_TEMPLATES.filter(function (t) {
+      return state.aiCat === '全部' || t.cat === state.aiCat;
+    })[0] || AI_TEMPLATES[0];
+    if (first) selectAITemplate(first.id);
+  }
+  function aiQuickCopy(id) {
+    selectAITemplate(id);
+    var t = aiCurrent();
+    if (t) aiCopyText(aiBuildPrompt(t), '已复制「' + t.title + '」模板');
+  }
+  function aiClearVars() {
+    state.aiVarVals = {};
+    renderAIVars();
+    renderAIPreview();
+    toast('已清空填写');
+  }
+
+  /* ---------- 渲染层 · 文档中心 ---------- */
+  function renderDocs() {
+    var grid = byId('docGrid');
+    if (!grid) return;
+    var preset = [
+      { t: '2027年教学班名单', d: '腾讯在线表格 · 名单与积分原始数据', u: '' },
+      { t: '学生档案（本工作台）', d: '本机 · 学生信息与积分（先导入名单）', u: '' },
+      { t: '成绩记录（本工作台）', d: '本机 · 体育与生物成绩', u: '' },
+      { t: '腾讯文档首页', d: '新建 / 打开我的表格与文档', u: 'https://docs.qq.com' }
+    ];
+    var all = preset.concat(state.docs || []);
+    var html = '';
+    all.forEach(function (d) {
+      html += '<a class="doc-card" href="' + escapeHtml(d.u) + '" target="_blank" rel="noopener">' +
+        '<div class="doc-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"><path d="M4 4h10l6 6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M14 4v6h6"/></svg></div>' +
+        '<div><div class="doc-t">' + escapeHtml(d.t) + '</div><div class="doc-d">' + escapeHtml(d.d || '') + '</div></div>' +
+        '</a>';
+    });
+    grid.innerHTML = html;
+  }
+
+  /* ---------- 渲染层 · 加减分辅助（原因、学生选择） ---------- */
+  function sortedRows() {
+    return gradeRows().slice().sort(function (a, b) { return studentName(a).localeCompare(studentName(b), 'zh-CN'); });
+  }
+
+  function renderReasonChips() {
+    var box = byId('reasonChips');
+    if (!box) return;
+    var down = state.point < 0;
+    var list = down ? REASONS_DOWN : REASONS_UP;
+    var slot = down ? 'down' : 'up';
+    if (list.indexOf(state.reason) === -1) state.reason = reasonStore[slot] || '';
+    if (list.indexOf(state.reason) === -1) state.reason = '';
+    var html = '';
+    list.forEach(function (r) {
+      html += '<button type="button" class="rchip' + (down ? ' dn' : '') + (state.reason === r ? ' on' : '') +
+        '" data-r="' + escapeHtml(r) + '">' + escapeHtml(r) + '</button>';
+    });
+    box.innerHTML = html;
+    txt(byId('reasonLabel'), down ? '2. 选择原因（减分项）' : '2. 选择原因（加分项）');
+  }
+
+  function renderStudentSelect() {
+    var list = sortedRows();
+    var opts = '';
+    list.forEach(function (r) {
+      opts += '<option value="' + escapeHtml(r._id) + '">' + escapeHtml(studentName(r)) + '</option>';
+    });
+
+    var s1 = byId('stuSelect');
+    if (s1) {
+      s1.innerHTML = '<option value="">— 选择学生 —</option>' + opts;
+      var exists = false;
+      list.forEach(function (r) { if (r._id === state.pickId) exists = true; });
+      s1.value = exists ? state.pickId : '';
+      state.pickId = s1.value;
+    }
+
+    var s2 = byId('gStudent');
+    if (s2) {
+      var keep = s2.value;
+      s2.innerHTML = '<option value="">— 选择学生 —</option>' + opts;
+      if (keep) s2.value = keep;
+    }
+  }
+
+  /* ---------- 渲染层 · 成绩记录 ---------- */
+  function fmtDay(v) {
+    if (!v) return '';
+    return String(v).slice(0, 10);
+  }
+
+  // 秒数转成 分′秒″（800/1000 米这类长跑看着直观）
+  function fmtSec(v) {
+    var n = Math.round(v);
+    var m = Math.floor(n / 60);
+    var s = n % 60;
+    return m + '′' + (s < 10 ? '0' + s : s) + '″';
+  }
+
+  function recsOf(subject) {
+    // 成绩表只存姓名，按当前年级的姓名集合隔离两个年级的数据
+    var names = gradeNames();
+    var out = state.recs.filter(function (r) {
+      if ((r[G_SUB] || '') !== subject) return false;
+      return names[String(r[G_STU] || '').trim()] === 1;
+    });
+    out.sort(function (a, b) {
+      var da = fmtDay(a[G_DATE]), dbb = fmtDay(b[G_DATE]);
+      if (da !== dbb) return dbb.localeCompare(da);
+      return String(a[G_ITEM] || '').localeCompare(String(b[G_ITEM] || ''), 'zh-CN');
+    });
+    return out;
+  }
+
+  function recItemList(subject) {
+    var all = recsOf(subject);
+    var map = {}, order = [];
+    all.forEach(function (r) {
+      var it = String(r[G_ITEM] || '').trim() || '未命名';
+      if (!map[it]) { map[it] = { name: it, n: 0, sum: 0, cnt: 0, counted: 0 }; order.push(it); }
+      var o = map[it];
+      o.n++;
+      var v = num(r[G_VAL]);
+      if (v !== null) { o.sum += v; o.cnt++; }
+      if (String(r[G_NOTE] || '').indexOf('已计入积分') !== -1) o.counted++;
+    });
+    return { list: order.map(function (k) { return map[k]; }), total: all.length };
+  }
+
+  function recItemOf(r) {
+    return String(r[G_ITEM] || '').trim() || '未命名';
+  }
+
+  function renderRecs() {
+    var body = byId('recList');
+    if (!body) return;
+    var all = recsOf(state.gradeSubject);
+    var stat = recItemList(state.gradeSubject);
+
+    // 选中的项目如果已不存在（被删或切了科目），回到「全部」
+    var exists = false;
+    stat.list.forEach(function (o) { if (o.name === state.recItem) exists = true; });
+    if (!exists) state.recItem = '';
+
+    var list = state.recItem ? all.filter(function (r) { return recItemOf(r) === state.recItem; }) : all;
+
+    var fb = byId('recFilter');
+    if (fb) {
+      var fh = '';
+      if (stat.list.length) {
+        fh += '<button class="fchip' + (state.recItem ? '' : ' on') + '" data-item="">全部<i>' + all.length + '</i></button>';
+        stat.list.forEach(function (o) {
+          fh += '<button class="fchip' + (state.recItem === o.name ? ' on' : '') + '" data-item="' +
+            escapeHtml(o.name) + '">' + escapeHtml(o.name) + '<i>' + o.n + '</i></button>';
+        });
+      }
+      fb.innerHTML = fh;
+    }
+
+    var html = '';
+    list.forEach(function (r) {
+      var val = num(r[G_VAL]);
+      var unit = String(r[G_UNIT] || '');
+      // 超过 1 分钟且单位是秒的（800/1000米）显示成 分′秒″
+      var long = val !== null && unit === '秒' && val >= 60;
+      html += '<tr data-rec="' + escapeHtml(r._id) + '">' +
+        '<td>' + escapeHtml(r[G_STU] || '') + '</td>' +
+        '<td>' + escapeHtml(r[G_ITEM] || '') +
+          (String(r[G_NOTE] || '').indexOf('已计入积分') !== -1
+            ? '<span style="font-size:10px;color:#0f9d76;border:1px solid #b7e6d6;border-radius:4px;padding:0 3px;margin-left:4px;white-space:nowrap">已计入</span>'
+            : '') +
+        '</td>' +
+        '<td class="num">' + (val === null ? '—' : (long ? fmtSec(val) : val)) +
+          (long ? '' : '<span style="font-size:11px;color:#94a3b8"> ' + escapeHtml(unit) + '</span>') + '</td>' +
+        '<td style="color:#94a3b8;font-size:12px">' + escapeHtml(fmtDay(r[G_DATE])) + '</td>' +
+        '<td><button class="rec-del" data-del="' + escapeHtml(r._id) + '">删除</button></td>' +
+        '</tr>';
+    });
+    if (!html) {
+      html = '<tr><td colspan="5" style="text-align:center;color:#94a3b8">' +
+        (all.length ? '这个项目还没有记录' : '还没有' + escapeHtml(state.gradeSubject) + '成绩记录') + '</td></tr>';
+    }
+    body.innerHTML = html;
+
+    if (state.recItem) {
+      var cur = null;
+      stat.list.forEach(function (o) { if (o.name === state.recItem) cur = o; });
+      var avg = cur.cnt ? Math.round(cur.sum / cur.cnt * 10) / 10 : null;
+      var isLong = false;
+      all.forEach(function (r) {
+        if (recItemOf(r) === state.recItem && String(r[G_UNIT] || '') === '秒' && num(r[G_VAL]) >= 60) isLong = true;
+      });
+      txt(byId('recSub'), state.recItem + ' · ' + cur.n + ' 条 · 均分 ' +
+        (avg === null ? '—' : (isLong ? fmtSec(avg) : avg)) +
+        (cur.counted && cur.counted < cur.n ? ' · 已计入 ' + cur.counted : ''));
+    } else {
+      txt(byId('recSub'), '共 ' + all.length + ' 条' +
+        (stat.list.length > 1 ? ' · ' + stat.list.length + ' 个项目' : ''));
+    }
+    txt(byId('gradeSub'), state.grade === '九年级'
+      ? '体育 ' + recsOf('体育').length + ' 条'
+      : '体育 ' + recsOf('体育').length + ' 条 / 生物 ' + recsOf('生物').length + ' 条');
+
+    // 200 米面板是七年级导入的原始数据，只在七年级的体育科目下显示
+    var rp = byId('runPanel');
+    if (rp) rp.style.display = (state.gradeSubject === '体育' && state.grade === '七年级') ? '' : 'none';
+  }
+
+  /* ---------- 成绩分析 · 计算层（只读 state，不碰 DOM） ---------- */
+  function rowOfName(name) {
+    var hit = null;
+    var key = String(name || '');
+    state.rows.forEach(function (r) { if (studentName(r) === key) hit = r; });
+    return hit;
+  }
+
+  // 计时类项目数值越小越好
+  function isLowerBetter(item, unit) {
+    if (unit === '秒') return true;
+    return /跑|游泳|计时|往返|折返/.test(String(item || ''));
+  }
+
+  function anaVal(v, unit, lower) {
+    if (v === null || v === undefined || isNaN(v)) return '—';
+    if (lower && unit === '秒' && v >= 60) return fmtSec(Math.round(v));
+    return String(Math.round(v * 10) / 10);
+  }
+
+  function analysisOf() {
+    var subject = state.gradeSubject;
+    var all = recsOf(subject);
+    if (!all.length) return null;
+
+    // 分析对象：优先「已录入成绩」选中的项目；没选就取最新测试日期那项
+    var item = state.recItem;
+    if (!item) {
+      var latest = '', latestItem = '';
+      all.forEach(function (r) {
+        var d = fmtDay(r[G_DATE]);
+        if (d && d > latest) { latest = d; latestItem = recItemOf(r); }
+      });
+      item = latestItem || ((recItemList(subject).list[0] || {}).name || '');
+    }
+    if (!item) return null;
+
+    var recs = all.filter(function (r) {
+      return recItemOf(r) === item && num(r[G_VAL]) !== null;
+    });
+    if (!recs.length) return null;
+
+    var unit = String(recs[0][G_UNIT] || '');
+    var lower = isLowerBetter(item, unit);
+
+    // 按日期分组；无日期的排最前（视为最早）
+    var byDate = {}, keys = [];
+    recs.forEach(function (r) {
+      var d = fmtDay(r[G_DATE]) || '';
+      if (!byDate[d]) { byDate[d] = []; keys.push(d); }
+      byDate[d].push(r);
+    });
+    keys.sort();
+    var curKey = keys[keys.length - 1];
+
+    // 同一学生同一天多条，以最后一条为准
+    var seen = {}, cur = [];
+    byDate[curKey].forEach(function (r) {
+      var nm = String(r[G_STU] || '');
+      if (Object.prototype.hasOwnProperty.call(seen, nm)) { cur[seen[nm]] = r; return; }
+      seen[nm] = cur.length;
+      cur.push(r);
+    });
+
+    var vals = [];
+    cur.forEach(function (r) { vals.push(num(r[G_VAL])); });
+    var n = vals.length;
+    if (!n) return null;
+
+    var sum = 0, mini = Infinity, maxi = -Infinity;
+    vals.forEach(function (v) {
+      sum += v;
+      if (v < mini) mini = v;
+      if (v > maxi) maxi = v;
+    });
+    var avg = sum / n;
+    var sv = vals.slice().sort(function (a, b) { return a - b; });
+    var med = n % 2 ? sv[(n - 1) / 2] : (sv[n / 2 - 1] + sv[n / 2]) / 2;
+    var vs = 0;
+    vals.forEach(function (v) { vs += (v - avg) * (v - avg); });
+    var sd = Math.sqrt(vs / n);
+
+    // 排序：好的在前
+    var ordered = cur.slice().sort(function (a, b) {
+      var x = num(a[G_VAL]), y = num(b[G_VAL]);
+      return lower ? x - y : y - x;
+    });
+
+    var genders = { '男': [], '女': [] };
+    var genderOpts = state.options['性别'] || [];
+    cur.forEach(function (r) {
+      var row = rowOfName(r[G_STU]);
+      if (!row) return;
+      var g = String(row[F_GENDER] || '');
+      for (var gi = 0; gi < genderOpts.length; gi++) {
+        if (genderOpts[gi].id === g) { g = genderOpts[gi].text; break; }
+      }
+      if (genders[g]) genders[g].push(num(r[G_VAL]));
+    });
+
+    // 成绩区间分布（按实际成绩四等分，不是国标评级）
+    var palette = lower
+      ? ['#0f9d76', '#4bbf9a', '#f59e0b', '#e5484d']
+      : ['#e5484d', '#f59e0b', '#4bbf9a', '#0f9d76'];
+    var showV = function (v) { return anaVal(v, unit, lower); };
+    var segs = [
+      { label: '', n: 0, color: palette[0] },
+      { label: '', n: 0, color: palette[1] },
+      { label: '', n: 0, color: palette[2] },
+      { label: '', n: 0, color: palette[3] }
+    ];
+    var span = maxi - mini;
+    if (span <= 0) {
+      segs[0].label = showV(mini);
+      segs[0].n = n;
+    } else {
+      var c1 = mini + span / 4, c2 = mini + span / 2, c3 = mini + span * 3 / 4;
+      segs[0].label = '≤ ' + showV(c1);
+      segs[1].label = showV(c1) + ' ~ ' + showV(c2);
+      segs[2].label = showV(c2) + ' ~ ' + showV(c3);
+      segs[3].label = '≥ ' + showV(c3);
+      vals.forEach(function (v) {
+        if (v <= c1) segs[0].n++;
+        else if (v <= c2) segs[1].n++;
+        else if (v <= c3) segs[2].n++;
+        else segs[3].n++;
+      });
+    }
+
+    // 上一次同项目
+    var prev = null;
+    if (keys.length > 1) {
+      var pk = keys[keys.length - 2];
+      prev = { date: pk, map: {}, n: 0, sum: 0 };
+      byDate[pk].forEach(function (r) {
+        var v = num(r[G_VAL]);
+        prev.map[String(r[G_STU] || '')] = v;
+        prev.sum += v;
+        prev.n++;
+      });
+    }
+
+    var gains = [], drops = [], flat = 0;
+    if (prev) {
+      cur.forEach(function (r) {
+        var nm = String(r[G_STU] || '');
+        if (!Object.prototype.hasOwnProperty.call(prev.map, nm)) return;
+        var old = prev.map[nm], v = num(r[G_VAL]);
+        var better = lower ? (old - v) : (v - old);
+        if (better > 0) gains.push({ name: nm, d: better, from: old, to: v });
+        else if (better < 0) drops.push({ name: nm, d: -better, from: old, to: v });
+        else flat++;
+      });
+      gains.sort(function (a, b) { return b.d - a.d; });
+      drops.sort(function (a, b) { return b.d - a.d; });
+    }
+
+    return {
+      subject: subject, item: item, unit: unit, lower: lower,
+      date: curKey, n: n, avg: avg, min: mini, max: maxi, med: med, sd: sd,
+      best: ordered[0], worst: ordered[ordered.length - 1],
+      genders: genders, segs: segs, prev: prev,
+      gains: gains, drops: drops, flat: flat, days: keys.length
+    };
+  }
+
+  /* ---------- 成绩分析 · 历次对比与逐学生（计算层） ---------- */
+  // 生成「同一科目下所有测试批次 × 每个学生」的对比数据
+  // 批次 = 项目名 + 测试日期；生物有单元测试/期末一二三多个批次
+  function historyOf(subject) {
+    var all = recsOf(subject).filter(function (r) { return num(r[G_VAL]) !== null; });
+    if (!all.length) return null;
+
+    var byBatch = {}, keys = [];
+    all.forEach(function (r) {
+      var it = recItemOf(r);
+      var d = fmtDay(r[G_DATE]) || '';
+      var k = it + '|' + d;
+      if (!byBatch[k]) { byBatch[k] = { item: it, date: d, list: [] }; keys.push(k); }
+      byBatch[k].list.push(r);
+    });
+    keys.sort(function (x, y) {
+      var A = byBatch[x], B = byBatch[y];
+      if (A.date !== B.date) return A.date.localeCompare(B.date);
+      return A.item.localeCompare(B.item, 'zh-CN');
+    });
+
+    // 单位以第一批为准，剔除单位不同的批次（避免分/秒混比）
+    var unit = String(byBatch[keys[0]].list[0][G_UNIT] || '');
+    keys = keys.filter(function (k) {
+      return String(byBatch[k].list[0][G_UNIT] || '') === unit;
+    });
+    if (!keys.length) return null;
+    var lower = isLowerBetter(byBatch[keys[0]].item, unit);
+
+    var rounds = keys.map(function (k) {
+      var bt = byBatch[k];
+      var seen = {}, list = [];
+      bt.list.forEach(function (r) {
+        var nm = String(r[G_STU] || '').trim();
+        if (Object.prototype.hasOwnProperty.call(seen, nm)) { list[seen[nm]] = r; return; }
+        seen[nm] = list.length; list.push(r);
+      });
+      var arr = list.map(function (r) {
+        return { name: String(r[G_STU] || '').trim(), val: num(r[G_VAL]) };
+      });
+      arr.sort(function (x, y) { return lower ? x.val - y.val : y.val - x.val; });
+      var valMap = {}, rankMap = {}, sum = 0;
+      arr.forEach(function (o, i) { rankMap[o.name] = i + 1; valMap[o.name] = o.val; sum += o.val; });
+      return {
+        date: bt.date, item: bt.item, n: arr.length,
+        avg: arr.length ? sum / arr.length : 0,
+        valMap: valMap, rankMap: rankMap
+      };
+    });
+
+    var genderOpts = state.options['性别'] || [];
+    var students = gradeRows().map(function (row) {
+      var nm = studentName(row);
+      var g = String(row[F_GENDER] || '');
+      for (var gi = 0; gi < genderOpts.length; gi++) {
+        if (genderOpts[gi].id === g) { g = genderOpts[gi].text; break; }
+      }
+      var values = rounds.map(function (rd) {
+        return Object.prototype.hasOwnProperty.call(rd.valMap, nm) ? rd.valMap[nm] : null;
+      });
+      var ranks = rounds.map(function (rd) {
+        return Object.prototype.hasOwnProperty.call(rd.rankMap, nm) ? rd.rankMap[nm] : null;
+      });
+      var present = ranks.filter(function (r) { return r !== null; });
+      var firstRank = present.length ? present[0] : null;
+      var lastRank = present.length ? present[present.length - 1] : null;
+      var trendRank = (firstRank !== null && lastRank !== null) ? (firstRank - lastRank) : null;
+      return { name: nm, gender: g, values: values, ranks: ranks,
+               firstRank: firstRank, lastRank: lastRank, trendRank: trendRank,
+               present: present.length };
+    });
+    // 按最新批次成绩排序（有值优先），无成绩排末尾
+    var li = rounds.length - 1;
+    students.sort(function (x, y) {
+      var xv = x.values[li], yv = y.values[li];
+      if (xv === null && yv === null) return x.name.localeCompare(y.name, 'zh-CN');
+      if (xv === null) return 1;
+      if (yv === null) return -1;
+      return lower ? xv - yv : yv - xv;
+    });
+    return { subject: subject, unit: unit, lower: lower, rounds: rounds, students: students };
+  }
+
+  /* ---------- 成绩分析 · 渲染层（只读计算结果） ---------- */
+  function anaPct(v, ref, lower) {
+    if (!v || !ref) return 0;
+    var p = lower ? (ref / v) : (v / ref);
+    return Math.max(6, Math.min(100, Math.round(p * 100)));
+  }
+
+  function anaCellClass(v, avg, h) {
+    if (v === null) return '';
+    var eps = h.unit === '秒' ? 1 : 0.5;
+    if (Math.abs(v - avg) < eps) return '';
+    var good = h.lower ? (v < avg) : (v > avg);
+    return good ? 'good' : 'bad';
+  }
+
+  function renderAnalysisDetail(h) {
+    var html = '';
+    var fv = function (v) { return anaVal(v, h.unit, h.lower); };
+    var nBatch = h.rounds.length;
+
+    // ① 历次班级均分时间轴
+    if (nBatch >= 2) {
+      html += '<div class="ana-sec"><div class="ana-sec-h">前几次成绩对比 · 班级均分<span>共 ' +
+        nBatch + ' 次测试</span></div><div class="ana-hist">';
+      h.rounds.forEach(function (rd, i) {
+        var dlt;
+        if (i === 0) dlt = '<div class="ana-hist-delta ana-flat">首次</div>';
+        else {
+          var dd = h.lower ? (h.rounds[i - 1].avg - rd.avg) : (rd.avg - h.rounds[i - 1].avg);
+          var cls = Math.abs(dd) < (h.unit === '秒' ? 1 : 0.5) ? 'ana-flat' : (dd > 0 ? 'ana-up' : 'ana-down');
+          var t = Math.abs(dd) < (h.unit === '秒' ? 1 : 0.5) ? '持平' : (dd > 0 ? '↑' : '↓') +
+            (h.unit === '秒' ? Math.round(Math.abs(dd)) + '″' : (Math.round(Math.abs(dd) * 10) / 10));
+          dlt = '<div class="ana-hist-delta ' + cls + '">' + t + '</div>';
+        }
+        html += '<div class="ana-hist-node">' +
+          '<div class="ana-hist-dot' + (i === nBatch - 1 ? ' last' : '') + '"></div>' +
+          '<div class="ana-hist-date" title="' + escapeHtml(rd.item) + '">' + escapeHtml(rd.item) + '</div>' +
+          '<div class="ana-hist-v">' + fv(rd.avg) + '</div>' +
+          '<div class="ana-hist-n">' + rd.n + ' 人 · ' + escapeHtml(rd.date || '未填') + '</div>' + dlt + '</div>';
+      });
+      html += '</div></div>';
+    }
+
+    // ② 每个学生 × 每次测试 对比矩阵
+    html += '<div class="ana-sec"><div class="ana-sec-h">每个学生 · 前几次成绩对比<span>' +
+      h.students.length + ' 人 · 成绩下为班内名次</span></div>';
+    html += '<div class="ana-mat-wrap"><table class="ana-mat"><thead><tr>' +
+      '<th>#</th><th>姓名</th>';
+    h.rounds.forEach(function (rd) {
+      html += '<th title="' + escapeHtml(rd.date || '') + '">' + escapeHtml(rd.item) +
+        '<small>' + escapeHtml((rd.date || '').slice(5)) + '</small></th>';
+    });
+    html += '<th>趋势</th></tr></thead><tbody>';
+    h.students.forEach(function (s, idx) {
+      var rk = s.lastRank;
+      var rkCls = rk === 1 ? 'top' : (rk === 2 || rk === 3 ? 'r2' : '');
+      html += '<tr><td class="ana-stu-rk ' + rkCls + '">' + (rk || '—') + '</td>' +
+        '<td class="nm">' + escapeHtml(s.name) + (s.gender ? '<small>' + escapeHtml(s.gender) + '</small>' : '') + '</td>';
+      h.rounds.forEach(function (rd, ci) {
+        var v = s.values[ci], r = s.ranks[ci];
+        var cls = v === null ? 'miss' : anaCellClass(v, rd.avg, h);
+        html += '<td class="v ' + cls + '">' + (v === null ? '—' : fv(v)) +
+          (r !== null ? '<small>第' + r + '</small>' : '') + '</td>';
+      });
+      var tr = s.trendRank;
+      var trHtml = tr === null ? '<td class="tr ana-flat">—</td>'
+        : (tr > 0 ? '<td class="tr ana-up">↑' + tr + '</td>'
+        : (tr < 0 ? '<td class="tr ana-down">↓' + (-tr) + '</td>'
+        : '<td class="tr ana-flat">持平</td>'));
+      html += trHtml + '</tr>';
+    });
+    html += '</tbody></table></div>';
+    html += '<div class="ana-tip">名次上升记 ↑、下降记 ↓（按班内排名比，避免各次试卷难度不同造成误判）。未参加某次测试显示「—」。</div>';
+    html += '</div>';
+    return html;
+  }
+
+  function renderAnalysis() {
+    var box = byId('anaBody');
+    if (!box) return;
+    var a = analysisOf();
+    var sub = byId('anaSub');
+
+    if (!a) {
+      txt(sub, '暂无数据');
+      box.innerHTML = '<div class="ana-empty">还没有可分析的' + escapeHtml(state.gradeSubject) +
+        '成绩。<br>在下面「成绩录入」录一次，或点「已录入成绩」里的项目按钮，这里会自动分析。</div>';
+      return;
+    }
+
+    txt(sub, a.item + ' · ' + (a.date || '未填日期') + ' · ' + a.n + ' 人');
+    var F = function (v) { return anaVal(v, a.unit, a.lower); };
+    var bestName = String(a.best[G_STU] || '');
+    var worstName = String(a.worst[G_STU] || '');
+    var html = '';
+
+    // ① 四个关键指标
+    html += '<div class="ana-kpis">' +
+      '<div class="ana-kpi"><div class="k">参测人数</div><div class="v">' + a.n +
+        '<small>人</small></div><div class="n">全班 ' + gradeRows().length + ' 人</div></div>' +
+      '<div class="ana-kpi"><div class="k">平均成绩</div><div class="v">' + F(a.avg) +
+        '</div><div class="n">中位数 ' + F(a.med) + '</div></div>' +
+      '<div class="ana-kpi"><div class="k">最好</div><div class="v">' + F(num(a.best[G_VAL])) +
+        '</div><div class="n">' + escapeHtml(bestName) + '</div></div>' +
+      '<div class="ana-kpi"><div class="k">最需关注</div><div class="v">' + F(num(a.worst[G_VAL])) +
+        '</div><div class="n">' + escapeHtml(worstName) + '</div></div>' +
+      '</div>';
+
+    // ② 男女对比
+    var gm = a.genders['男'], gf = a.genders['女'];
+    if (gm.length || gf.length) {
+      var avgOf = function (arr) {
+        var s = 0;
+        arr.forEach(function (v) { s += v; });
+        return arr.length ? s / arr.length : 0;
+      };
+      var bAvg = avgOf(gm), gAvg = avgOf(gf);
+      var ref = a.lower ? Math.min(bAvg || Infinity, gAvg || Infinity)
+                        : Math.max(bAvg, gAvg);
+      if (!isFinite(ref)) ref = Math.max(bAvg, gAvg);
+      html += '<div class="ana-sec"><div class="ana-sec-h">男女对比<span>均分</span></div>';
+      if (gm.length) {
+        html += '<div class="ana-bar-row"><div class="ana-bar-lab">男生 ' + gm.length + '人</div>' +
+          '<div class="ana-bar-track"><div class="ana-bar-fill" style="width:' + anaPct(bAvg, ref, a.lower) +
+          '%;background:#3b82f6"></div></div><div class="ana-bar-val">' + F(bAvg) + '</div></div>';
+      }
+      if (gf.length) {
+        html += '<div class="ana-bar-row"><div class="ana-bar-lab">女生 ' + gf.length + '人</div>' +
+          '<div class="ana-bar-track"><div class="ana-bar-fill" style="width:' + anaPct(gAvg, ref, a.lower) +
+          '%;background:#ec4899"></div></div><div class="ana-bar-val">' + F(gAvg) + '</div></div>';
+      }
+      html += '</div>';
+    }
+
+    // ③ 成绩区间分布（人数太少时不做分布，避免误导）
+    if (a.n >= 3) {
+      html += '<div class="ana-sec"><div class="ana-sec-h">成绩分布<span>按本次成绩四等分区间</span></div>';
+      a.segs.forEach(function (s) {
+        var w = s.n ? Math.max(4, Math.round(s.n / a.n * 100)) : 0;
+        html += '<div class="ana-dist-row">' +
+          '<div class="ana-dist-lab"><b style="font-weight:600">' + escapeHtml(s.label) +
+          '</b><span>' + s.n + ' 人 · ' + Math.round(s.n / a.n * 100) + '%</span></div>' +
+          '<div class="ana-bar-track"><div class="ana-bar-fill" style="width:' + w +
+          '%;background:' + s.color + (s.n ? '' : ';min-width:0') + '"></div></div></div>';
+      });
+      html += '</div>';
+    }
+
+    // ④ 与上次对比
+    html += '<div class="ana-sec"><div class="ana-sec-h">与上次对比<span>' +
+      (a.prev ? escapeHtml(a.prev.date || '未填日期') : '暂无上次记录') + '</span></div>';
+    if (a.prev) {
+      var secUnit = a.unit === '秒';
+      var li = function (o, color) {
+        var d = secUnit ? Math.round(o.d) + '″' : (Math.round(o.d * 10) / 10) + (a.unit || '');
+        return '<div class="ana-cmp-li"><span>' + escapeHtml(o.name) + '</span><i style="color:' +
+          color + '">' + d + '</i></div>';
+      };
+      var gainHtml = a.gains.slice(0, 3).map(function (o) { return li(o, '#0f9d76'); }).join('') ||
+        '<div class="ana-cmp-li" style="color:#94a3b8">暂无进步</div>';
+      var dropHtml = a.drops.slice(0, 3).map(function (o) { return li(o, '#e5484d'); }).join('') ||
+        '<div class="ana-cmp-li" style="color:#94a3b8">没有退步</div>';
+      html += '<div class="ana-cmp">' +
+        '<div class="ana-cmp-col"><div class="ana-cmp-t" style="color:#0f9d76">进步 ' +
+          (a.gains.length) + ' 人</div>' + gainHtml + '</div>' +
+        '<div class="ana-cmp-col"><div class="ana-cmp-t" style="color:#e5484d">退步 ' +
+          (a.drops.length) + ' 人</div>' + dropHtml + '</div>' +
+        '</div>';
+    } else {
+      html += '<div class="ana-empty">这是该项目第一次记录，下次再测就能自动对比进步幅度。</div>';
+    }
+    html += '</div>';
+
+    // ⑤ 一句话结论
+    var tip = '本次<b>' + escapeHtml(a.item) + '</b>共 ' + a.n + ' 人参加，平均 <b>' + F(a.avg) +
+      '</b>；最好 ' + escapeHtml(bestName) + ' ' + F(num(a.best[G_VAL])) +
+      '，最需关注 ' + escapeHtml(worstName) + ' ' + F(num(a.worst[G_VAL])) + '。';
+    if (gm.length && gf.length) {
+      tip += '男生均分 ' + F(bAvg) + '、女生均分 ' + F(gAvg) + '。';
+    }
+    if (a.prev) {
+      var pAvg = a.prev.n ? a.prev.sum / a.prev.n : 0;
+      var better = a.lower ? (pAvg - a.avg) : (a.avg - pAvg);
+      var eps = a.unit === '秒' ? 1 : 0.5;
+      var dTxt = (Math.round(Math.abs(better) * 10) / 10) + (a.unit === '秒' ? '″' : (a.unit || ''));
+      tip += '与上次相比，<b>' + a.gains.length + ' 人进步、' + a.drops.length + ' 人退步</b>，班级平均' +
+        (Math.abs(better) < eps ? '基本持平。' : (better > 0 ? '提高 ' + dTxt + '。' : '下降 ' + dTxt + '。'));
+    }
+    if (a.drops.length) {
+      tip += '建议重点跟进：' + a.drops.slice(0, 2).map(function (o) { return escapeHtml(o.name); }).join('、') + '。';
+    } else if (a.n >= 4) {
+      tip += '提示：' + escapeHtml(worstName) + ' 与班级平均差距较大，可安排课后单独练习。';
+    }
+    html += '<div class="ana-note">' + tip + '</div>';
+
+    // ⑥ 历次对比 + ⑦ 每个学生分析
+    var his = historyOf(a.subject);
+    if (his) {
+      html += renderAnalysisDetail(his);
+      box.innerHTML = html;
+      return;
+    }
+
+    box.innerHTML = html;
+  }
+
+  /* ---------- 成绩排名（按项目 / 批次） ---------- */
+  function genderTextOf(row) {
+    var g = String(row[F_GENDER] || '');
+    (state.options['性别'] || []).forEach(function (o) { if (o.id === g) g = o.text; });
+    return g;
+  }
+
+  function rankDatesOf(item) {
+    var seen = {}, out = [];
+    recsOf(state.gradeSubject).forEach(function (r) {
+      if (recItemOf(r) !== item || num(r[G_VAL]) === null) return;
+      var d = fmtDay(r[G_DATE]) || '';
+      seen[d] = 1;
+    });
+    Object.keys(seen).forEach(function (d) { out.push(d); });
+    out.sort(function (a, b) { return b.localeCompare(a); });
+    return out;
+  }
+
+  function rankListAt(item, date) {
+    var all = recsOf(state.gradeSubject).filter(function (r) {
+      return recItemOf(r) === item && num(r[G_VAL]) !== null && (fmtDay(r[G_DATE]) || '') === date;
+    });
+    var unit = all.length ? String(all[0][G_UNIT] || '') : '';
+    var lower = isLowerBetter(item, unit);
+    var seen = {}, list = [];
+    all.forEach(function (r) {
+      var nm = String(r[G_STU] || '').trim();
+      if (!nm) return;
+      if (Object.prototype.hasOwnProperty.call(seen, nm)) { list[seen[nm]] = r; return; }
+      seen[nm] = list.length; list.push(r);
+    });
+    list.sort(function (a, b) {
+      var d = num(a[G_VAL]) - num(b[G_VAL]);
+      return lower ? d : -d;
+    });
+    var rows = [], rank = 0, lastVal = null;
+    list.forEach(function (r, i) {
+      var v = num(r[G_VAL]);
+      if (lastVal === null || Math.abs(v - lastVal) > 0.0001) { rank = i + 1; lastVal = v; }
+      rows.push({ name: String(r[G_STU] || '').trim(), val: v, rank: rank });
+    });
+    return { rows: rows, unit: unit, lower: lower };
+  }
+
+  function scoreRankData() {
+    var items = [], imap = {};
+    recsOf(state.gradeSubject).forEach(function (r) {
+      if (num(r[G_VAL]) === null) return;
+      var it = recItemOf(r);
+      if (!imap[it]) { imap[it] = 1; items.push(it); }
+    });
+    if (!items.length) return null;
+    var item = state.rankItem && imap[state.rankItem] ? state.rankItem
+      : (state.recItem && imap[state.recItem] ? state.recItem : items[0]);
+    state.rankItem = item;
+    var dates = rankDatesOf(item);
+    var date = state.rankDate && dates.indexOf(state.rankDate) >= 0 ? state.rankDate : dates[0];
+    var cur = rankListAt(item, date);
+    if (!cur.rows.length) return null;
+    var prevDate = dates[dates.indexOf(date) + 1] || '';
+    var prev = prevDate ? rankListAt(item, prevDate) : null;
+    var prevRank = {};
+    if (prev) prev.rows.forEach(function (o) { prevRank[o.name] = o.rank; });
+    var sum = 0, present = {};
+    cur.rows.forEach(function (o) {
+      sum += o.val;
+      present[o.name] = 1;
+      var row = rowOfName(o.name);
+      o.gender = row ? genderTextOf(row) : '';
+      o.prev = Object.prototype.hasOwnProperty.call(prevRank, o.name) ? prevRank[o.name] : null;
+      o.trend = o.prev === null ? null : o.prev - o.rank;
+    });
+    var absent = gradeRows().filter(function (r) { return !present[studentName(r)]; })
+      .map(function (r) { return { name: studentName(r), gender: genderTextOf(r) }; });
+    return {
+      items: items, dates: dates, item: item, date: date, prevDate: prevDate,
+      unit: cur.unit, lower: cur.lower, rows: cur.rows, absent: absent,
+      avg: sum / cur.rows.length
+    };
+  }
+
+  function renderScoreRank() {
+    var box = byId('scoreRankBody');
+    if (!box) return;
+    var selI = byId('scoreRankItem'), selD = byId('scoreRankDate'), ck = byId('scoreRankAbsent');
+    if (ck) ck.checked = !!state.rankAbsent;
+    var d = scoreRankData();
+    if (!d) {
+      if (selI) selI.innerHTML = '<option value="">暂无成绩</option>';
+      if (selD) selD.innerHTML = '<option value="">暂无批次</option>';
+      txt(byId('scoreRankSub'), '暂无数据');
+      box.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#94a3b8">还没有' +
+        escapeHtml(state.gradeSubject) + '成绩，录入后这里会自动排名</td></tr>';
+      return;
+    }
+    if (selI) {
+      selI.innerHTML = d.items.map(function (it) {
+        return '<option value="' + escapeHtml(it) + '">' + escapeHtml(it) + '</option>';
+      }).join('');
+      selI.value = d.item;
+    }
+    if (selD) {
+      var opts = '<option value="">最新一次 · ' + escapeHtml(d.date || '未填日期') + '</option>';
+      d.dates.forEach(function (x) {
+        if (x === d.date) return;
+        opts += '<option value="' + escapeHtml(x) + '">' + escapeHtml(x) + '</option>';
+      });
+      selD.innerHTML = opts;
+      selD.value = (state.rankDate && state.rankDate !== d.date) ? state.rankDate : '';
+    }
+    txt(byId('scoreRankSub'), d.item + ' · ' + (d.date || '未填日期') + ' · ' + d.rows.length + ' 人');
+    var F = function (v) { return anaVal(v, d.unit, d.lower); };
+    var eps = d.unit === '秒' ? 1 : 0.5;
+    var html = '';
+    d.rows.forEach(function (o) {
+      var cls = o.rank === 1 ? 'top1' : (o.rank <= 3 ? 'top3' : '');
+      var diff = o.val - d.avg;
+      var good = ((diff < 0) === d.lower);
+      var flat = Math.abs(diff) < eps;
+      var diffTxt = flat ? '持平' : ((good ? '↑' : '↓') + F(Math.abs(diff)));
+      var trend = o.trend === null ? '—'
+        : (o.trend > 0 ? '↑' + o.trend : (o.trend < 0 ? '↓' + (-o.trend) : '持平'));
+      var tcls = o.trend === null ? 'ana-flat'
+        : (o.trend > 0 ? 'ana-up' : (o.trend < 0 ? 'ana-down' : 'ana-flat'));
+      var dcls = flat ? 'ana-flat' : (good ? 'ana-up' : 'ana-down');
+      html += '<tr><td class="rk-no ' + cls + '">' + o.rank + '</td>' +
+        '<td class="nm">' + escapeHtml(o.name) + '</td>' +
+        '<td>' + (o.gender ? '<span class="gtag ' + (o.gender === '男' ? 'm' : o.gender === '女' ? 'f' : '') + '">' +
+          escapeHtml(o.gender) + '</span>' : '—') + '</td>' +
+        '<td class="num">' + F(o.val) + '</td>' +
+        '<td class="' + dcls + '">' + diffTxt + '</td>' +
+        '<td class="rk-trend ' + tcls + '">' + trend + '</td></tr>';
+    });
+    if (state.rankAbsent) {
+      d.absent.forEach(function (o) {
+        html += '<tr class="rk-absent"><td class="rk-no">—</td><td class="nm">' + escapeHtml(o.name) +
+          '</td><td>' + escapeHtml(o.gender || '') + '</td><td>未参加</td><td>—</td><td>—</td></tr>';
+      });
+    }
+    box.innerHTML = html;
+    txt(byId('scoreRankNote'), d.prevDate
+      ? '与上次（' + d.prevDate + '）对比名次；同分并列，下一名顺延。'
+      : '计时类项目用时越短名次越靠前；同分并列，下一名顺延。');
+  }
+
+  function renderBatch() {
+    var panel = byId('batchPanel');
+    if (!panel) return;
+    panel.style.display = state.batchOpen ? '' : 'none';
+    if (!state.batchOpen) return;
+
+    var item = byId('gItem').value.trim();
+    var unit = byId('gUnit').value.trim();
+    var date = byId('gDate').value || todayStr();
+    txt(byId('batchTitle'), state.gradeSubject + (item ? ' · ' + item : ''));
+    txt(byId('batchUnit'), unit ? '（' + unit + '）' : '');
+
+    // 自动同步重建时保住用户已填但没保存的内容（仅同一项目同一天有效）
+    var key = state.gradeSubject + '|' + item + '|' + date;
+    var keep = {};
+    if (state.batchKey === key) {
+      var oldInputs = document.querySelectorAll('#batchBody input');
+      for (var i = 0; i < oldInputs.length; i++) {
+        if (oldInputs[i].value.trim() !== '') keep[oldInputs[i].getAttribute('data-sid')] = oldInputs[i].value;
+      }
+    }
+    state.batchKey = key;
+
+    var body = byId('batchBody');
+    var html = '';
+    sortedRows().forEach(function (r) {
+      var old = '';
+      var oldId = '';
+      state.recs.forEach(function (rc) {
+        if ((rc[G_SUB] || '') !== state.gradeSubject) return;
+        if ((rc[G_ITEM] || '') !== item) return;
+        if ((rc[G_STU] || '') !== studentName(r)) return;
+        if (fmtDay(rc[G_DATE]) !== date) return;
+        old = num(rc[G_VAL]) === null ? '' : num(rc[G_VAL]);
+        oldId = rc._id;
+      });
+      var shown = old === '' ? (keep[r._id] || '') : old;
+      html += '<tr><td>' + escapeHtml(studentName(r)) + '</td>' +
+        '<td style="text-align:right"><input type="number" step="0.01" inputmode="decimal" data-sid="' + escapeHtml(r._id) +
+        '" data-rec="' + escapeHtml(oldId) + '" value="' + escapeHtml(shown) + '" class="' + (shown === '' ? '' : 'has') + '"></td></tr>';
+    });
+    body.innerHTML = html;
+    txt(byId('batchCount'), sortedRows().length + ' 人');
+  }
+
+  /* ---------- 渲染层 · 随机点名 ---------- */
+  function rollPool() {
+    var gender = state.rollGender;
+    var noRepeat = byId('rollNoRepeat') ? byId('rollNoRepeat').checked : true;
+    return state.rows.filter(function (r) {
+      if (gradeOf(r) !== state.grade) return false;
+      if (gender && r[F_GENDER] !== gender) return false;
+      if (noRepeat && state.rollUsed.indexOf(r._id) !== -1) return false;
+      return true;
+    });
+  }
+
+  function renderRoll() {
+    var pool = rollPool();
+    var total = gradeRows().filter(function (r) {
+      return !state.rollGender || r[F_GENDER] === state.rollGender;
+    }).length;
+    txt(byId('rollSub'), state.grade + ' · ' + (state.rollGender || '全班') + ' ' + total + ' 人');
+    txt(byId('rollLeft'), '本轮剩余 ' + pool.length + ' 人');
+
+    var log = byId('rollLog');
+    if (log) {
+      if (!state.rollUsed.length) {
+        log.innerHTML = '';
+      } else {
+        var html = '';
+        state.rollUsed.forEach(function (id) {
+          for (var i = 0; i < state.rows.length; i++) {
+            if (state.rows[i]._id === id) { html += '<span class="roll-tag">' + escapeHtml(studentName(state.rows[i])) + '</span>'; break; }
+          }
+        });
+        log.innerHTML = html;
+      }
+    }
+    if (state.rollLast) {
+      txt(byId('rollWho'), studentName(state.rollLast));
+      byId('rollResultPanel').style.display = '';
+    }
+  }
+
+  /* ---------- 渲染层 · 年级切换 ---------- */
+  function updateGradeUI() {
+    var bar = byId('gradeBar');
+    if (bar) {
+      var btns = bar.querySelectorAll('.gbtn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].className = 'gbtn' + (btns[i].getAttribute('data-grade') === state.grade ? ' on' : '');
+      }
+    }
+    txt(byId('appTitle'), state.grade + '教师工作台');
+    txt(byId('cntP7'), countGrade('七年级'));
+    txt(byId('cntP9'), countGrade('九年级'));
+
+    // 九年级只上体育，不显示生物
+    var bio = document.querySelector('#gradeSeg button[data-s="生物"]');
+    if (bio) bio.style.display = state.grade === '九年级' ? 'none' : '';
+    var sb = document.querySelectorAll('#gradeSeg button');
+    for (var k = 0; k < sb.length; k++) {
+      sb[k].className = sb[k].getAttribute('data-s') === state.gradeSubject ? 'on' : '';
+    }
+  }
+
+  function switchGrade(g) {
+    var next = g === '九年级' ? '九年级' : '七年级';
+    if (state.grade === next) return;
+    state.grade = next;
+    try { localStorage.setItem('wb_p7_grade', next); } catch (e) {}
+    state.pickId = '';
+    state.recItem = '';
+    state.rankItem = '';
+    state.rankDate = '';
+    state.batchOpen = false;
+    state.batchKey = '';
+    state.rollUsed = [];
+    state.rollLast = null;
+    state.simpleRows = [];
+    if (state.testProj !== 'run') { buildSimpleRows(true); renderSimpleRows(); }
+    swReset(true);
+    if (next === '九年级' && state.gradeSubject === '生物') state.gradeSubject = '体育';
+    if (next === '九年级' && state.boardSubject === '生物') state.boardSubject = '体育';
+    state.boardItem = '';
+    byId('gItem').value = '';
+    byId('gUnit').value = '';
+    fillItemList();
+    boardFillItems();
+    var rp = byId('rollResultPanel');
+    if (rp) rp.style.display = 'none';
+    var stage = byId('rollStage');
+    if (stage) { stage.className = 'roll-stage idle'; stage.textContent = '点下面的按钮开始'; }
+    refreshAll();
+    toast('已切到' + next);
+  }
+
+  /* ---------- 统一刷新入口（只在此处调度渲染，渲染函数之间互不调用） ---------- */
+  function refreshAll() {
+    updateGradeUI();
+    renderSortOptions();
+    renderHeader();
+    renderTodo();
+    renderStudentSelect();
+    renderReasonChips();
+    renderGrid();
+    renderRank();
+    renderStats();
+    renderChart();
+    renderFlow();
+    renderSport();
+    renderRunChart();
+    renderRecs();
+    renderScoreRank();
+    renderAnalysis();
+    renderBatch();
+    renderRoll();
+    renderDocs();
+    renderBoard();
+    renderPlan();
+    renderQb();
+    renderKb();
+    renderAIPreview();
+    aiSyncAutoInputs();
+  }
+
+  /* ---------- 业务动作 ---------- */
+  function reasonFor(v) {
+    if (!state.reason) return '';
+    var pool = v < 0 ? REASONS_DOWN : REASONS_UP;
+    return pool.indexOf(state.reason) === -1 ? '' : state.reason;
+  }
+
+  function applyPoint(row, value, reason) {
+    value = wholePoints(value);
+    if (!row || !value) return;
+    var flow = parseFlow(row);
+    flow.push({ t: flowStamp(flow), v: value, r: (reason || '').trim() || '课堂表现', d: todayStr() });
+    row[F_SCORE] = scoreOf(row) + value;
+    row[F_FLOW] = JSON.stringify(flow);
+    queueSave(row);
+    refreshAll();
+    var card = document.querySelector('.stu-card[data-id="' + row._id + '"]');
+    if (card) {
+      card.className = 'stu-card ' + (value > 0 ? 'flash-up' : 'flash-down');
+    }
+    toast(studentName(row) + ' ' + (value > 0 ? '+' : '') + value + ' 分');
+    buzz(value > 0 ? 25 : [15, 40, 15]);
+  }
+
+  /* ---------- 手动输入分数弹窗 ---------- */
+  var PT = { rowId: '', name: '', sign: 1 };
+  function ptRenderSign() {
+    var sg = byId('ptSign');
+    if (sg) { sg.textContent = PT.sign > 0 ? '+' : '−'; sg.className = 'pt-sign ' + (PT.sign > 0 ? 'plus' : 'minus'); }
+    txt(byId('ptTitle'), (PT.sign > 0 ? '加分' : '扣分') + (PT.name ? ' · ' + PT.name : ''));
+    txt(byId('ptWho'), PT.name ? ('给 ' + PT.name + ' 手动输入' + (PT.sign > 0 ? '加' : '减') + '的分数，确认后按当前所选原因记入流水。') : '');
+  }
+  function openPointDialog(row, sign) {
+    if (!row) return;
+    PT.rowId = row._id; PT.name = studentName(row); PT.sign = sign < 0 ? -1 : 1;
+    var v = byId('ptValue'); if (v) v.value = '';
+    ptRenderSign();
+    var m = byId('ptModal'); if (m) m.classList.add('on');
+    setTimeout(function () { try { if (v) v.focus(); } catch (e) {} }, 80);
+  }
+  function closePointDialog() { var m = byId('ptModal'); if (m) m.classList.remove('on'); PT.rowId = ''; PT.name = ''; }
+  function confirmPointDialog() {
+    var row = rowById(PT.rowId); if (!row) { closePointDialog(); return; }
+    var raw = byId('ptValue').value;
+    var n = Math.abs(parseFloat(raw));
+    if (!isFinite(n) || n <= 0) { toast('请输入具体的分数（大于 0）'); try { byId('ptValue').focus(); } catch (e) {} return; }
+    var v = Math.round(n) * PT.sign;
+    closePointDialog();
+    applyPoint(row, v, reasonFor(v));
+  }
+  function undoEntry(recordId, t) {
+    var row = null;
+    for (var i = 0; i < state.rows.length; i++) {
+      if (state.rows[i]._id === recordId) { row = state.rows[i]; break; }
+    }
+    if (!row) return;
+    var flow = parseFlow(row);
+    var idx = -1;
+    for (var j = 0; j < flow.length; j++) {
+      if (flow[j].t === t) { idx = j; break; }
+    }
+    if (idx < 0) { toast('这条记录已被改动'); return; }
+    var e = flow[idx];
+    var v = wholePoints(e.v);
+    // 同一条只冲正一次；原记录永久保留，撤销只追加一条反向记录
+    for (var k = 0; k < flow.length; k++) {
+      if (flow[k].x === t) { toast('这条已经撤销过了'); return; }
+    }
+    flow.push({
+      t: flowStamp(flow), v: -v,
+      r: '撤销：' + (e.r || '课堂表现'),
+      d: todayStr(), x: t
+    });
+    row[F_SCORE] = scoreOf(row) - v;
+    row[F_FLOW] = JSON.stringify(flow);
+    pushRecord(row);
+    refreshAll();
+    toast('已撤销 ' + studentName(row) + ' 的 ' +
+      (v > 0 ? '+' : '') + v + ' 分（原记录保留）');
+  }
+
+  /* ---------- 体考项目测试 ---------- */
+  function clockHtml(ms) {
+    var cs = Math.floor(ms / 10) % 100;
+    var totalS = Math.floor(ms / 1000);
+    var s = totalS % 60;
+    var m = Math.floor(totalS / 60);
+    return pad(m) + ':' + pad(s) + '<span class="cs">.' + pad(cs) + '</span>';
+  }
+  function clockText(ms) {
+    var cs = Math.floor(ms / 10) % 100;
+    var totalS = Math.floor(ms / 1000);
+    return pad(Math.floor(totalS / 60)) + ':' + pad(totalS % 60) + '.' + pad(cs);
+  }
+  function swElapsed() {
+    return state.swAcc + (state.swRunning ? (Date.now() - state.swBase) : 0);
+  }
+  function swPaint() {
+    var el = byId('swTime');
+    if (el) el.innerHTML = clockHtml(swElapsed());
+  }
+  function swStartPause() {
+    if (state.swRunning) {
+      state.swAcc += Date.now() - state.swBase;
+      state.swRunning = false;
+      if (state.swTick) { clearInterval(state.swTick); state.swTick = null; }
+      var b = byId('swStart');
+      if (b) { b.textContent = '继续'; b.className = 'sw-btn-start'; }
+      txt(byId('runTestSub'), '已暂停 ' + clockText(state.swAcc));
+      txt(byId('swLapNow'), '暂停中，可点「继续」或「记一次」');
+    } else {
+      state.swBase = Date.now();
+      state.swRunning = true;
+      var b2 = byId('swStart');
+      if (b2) { b2.textContent = '暂停'; b2.className = 'sw-btn-start pause'; }
+      txt(byId('runTestSub'), '计时中…');
+      txt(byId('swLapNow'), '学生冲线时点「记一次」，依次记录名次');
+      if (state.swTick) clearInterval(state.swTick);
+      state.swTick = setInterval(swPaint, 47);
+    }
+    var lap = byId('swLap');
+    if (lap) lap.disabled = false;
+  }
+  function swLap() {
+    var ms = swElapsed();
+    if (ms <= 0) { toast('先点「开始」计时'); return; }
+    state.swLaps.push({ ms: ms, sid: '' });
+    buzz(18);
+    renderLaps();
+  }
+  function swReset(silent) {
+    if (state.swTick) { clearInterval(state.swTick); state.swTick = null; }
+    state.swRunning = false;
+    state.swAcc = 0;
+    state.swBase = 0;
+    state.swLaps = [];
+    var b = byId('swStart');
+    if (b) { b.textContent = '开始'; b.className = 'sw-btn-start'; }
+    var lap = byId('swLap');
+    if (lap) lap.disabled = true;
+    swPaint();
+    txt(byId('runTestSub'), '未开始');
+    txt(byId('swLapNow'), '点「开始」计时，学生冲线时点「记一次」');
+    renderLaps();
+    if (!silent) toast('秒表已复位');
+  }
+  function stuOptionsHtml(selectedSid) {
+    var html = '<option value="">请选择学生</option>';
+    gradeRows().forEach(function (r) {
+      html += '<option value="' + escapeHtml(r._id) + '"' + (r._id === selectedSid ? ' selected' : '') + '>' +
+        escapeHtml(studentName(r)) + ' · ' + escapeHtml(genderTextOf(r)) + '</option>';
+    });
+    return html;
+  }
+  function renderLaps() {
+    var box = byId('lapList');
+    if (!box) return;
+    txt(byId('lapCount'), state.swLaps.length + ' 条');
+    if (!state.swLaps.length) {
+      box.innerHTML = '<div class="todo-empty">还没有成绩，点上面「开始」后学生冲线时点「记一次」。</div>';
+      return;
+    }
+    var html = '';
+    state.swLaps.forEach(function (lp, i) {
+      var pend = lp.sid ? '' : ' pending';
+      html += '<div class="lap-row" data-i="' + i + '">' +
+        '<div class="lap-rank">' + (i + 1) + '</div>' +
+        '<div class="lap-time">' + clockText(lp.ms) + '</div>' +
+        '<select class="' + pend + '" data-lap-sel="' + i + '">' + stuOptionsHtml(lp.sid) + '</select>' +
+        '<button class="lap-del" data-lap-del="' + i + '" title="删除这一条">×</button>' +
+        '</div>';
+    });
+    box.innerHTML = html;
+  }
+  function runItemFor(row) { return genderTextOf(row) === '女' ? '800米跑' : '1000米跑'; }
+  function writeGradeOne(name, subject, item, val, unit, date, note) {
+    var existId = findRecId(name, subject, item, date);
+    var fullNote = note || '';
+    var props = gradePayload(name, subject, item, val, unit, date, fullNote);
+    return existId
+      ? db.updateRecord({ databaseId: DB_GRADE, recordId: existId, properties: props })
+      : db.addRecord({ databaseId: DB_GRADE, properties: props });
+  }
+  function saveLapGrades() {
+    if (!db) { toast('本机存储异常，无法保存'); return; }
+    var date = byId('runTestDate').value || todayStr();
+    var note = byId('runTestNote').value.trim();
+    var jobs = [];
+    state.swLaps.forEach(function (lp, i) {
+      if (!lp.sid) return;
+      var row = rowById(lp.sid);
+      if (!row) return;
+      var sec = Math.round(lp.ms) / 1000;
+      jobs.push({
+        name: studentName(row),
+        item: runItemFor(row),
+        val: Math.round(sec * 10) / 10,
+        unit: '秒',
+        note: (note ? note + ' · ' : '') + '秒表第' + (i + 1) + '名'
+      });
+    });
+    if (!jobs.length) { toast('先在每条成绩后面选学生姓名'); return; }
+    var skipped = state.swLaps.length - jobs.length;
+    var btn = byId('lapSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    var ok = 0, fail = 0;
+    function step(k) {
+      if (k >= jobs.length) {
+        btn.disabled = false;
+        btn.textContent = '保存这些成绩到学生';
+        swReset(true);
+        loadRecs();
+        toast(fail ? ('已保存 ' + ok + ' 条，失败 ' + fail + ' 条') : ('已保存 ' + ok + ' 条成绩' + (skipped ? '，跳过 ' + skipped + ' 条未选姓名' : '')));
+        return;
+      }
+      var j = jobs[k];
+      btn.textContent = '保存中 ' + (k + 1) + '/' + jobs.length;
+      writeGradeOne(j.name, '体育', j.item, j.val, j.unit, date, j.note)
+        .then(function () { ok++; })
+        .catch(function (err) { fail++; console.error('[database] 体考成绩保存失败', err); })
+        .then(function () { step(k + 1); });
+    }
+    step(0);
+  }
+  // 后三项：按当前年级名单顺序固定列出，老师只填成绩，不再选学生
+  function buildSimpleRows(force) {
+    var list = gradeRows();
+    var same = !force && state.simpleRows.length === list.length && state.simpleRows.every(function (r, i) {
+      return r.sid === list[i]._id;
+    });
+    if (same) return;
+    state.simpleRows = list.map(function (r) {
+      return { sid: r._id, name: studentName(r), gender: genderTextOf(r), val: '' };
+    });
+  }
+  function renderSimpleRows() {
+    var box = byId('simpleRows');
+    if (!box) return;
+    buildSimpleRows(false);
+    txt(byId('simpleCount'), state.simpleRows.length + ' 人');
+    if (!state.simpleRows.length) {
+      box.innerHTML = '<div class="todo-empty">当前年级还没有学生名单。<button class="btn" style="margin-top:10px" id="btnRosterEmpty" type="button">＋ 导入学生名单</button></div>';
+      return;
+    }
+    var html = '';
+    state.simpleRows.forEach(function (row, i) {
+      var gcls = row.gender === '女' ? 'f' : 'm';
+      html += '<div class="simple-row" data-i="' + i + '">' +
+        '<div class="simple-no">' + (i + 1) + '</div>' +
+        '<div class="simple-name" title="' + escapeHtml(row.name) + '">' + escapeHtml(row.name) + '</div>' +
+        '<div class="simple-gender"><span class="gtag ' + gcls + '">' + escapeHtml(row.gender || '—') + '</span></div>' +
+        '<input class="field" type="number" step="0.01" inputmode="decimal" data-simple-val="' + i + '" value="' + escapeHtml(row.val) + '" placeholder="成绩">' +
+        '</div>';
+    });
+    box.innerHTML = html;
+  }
+  function saveSimpleGrades() {
+    if (!db) { toast('本机存储异常，无法保存'); return; }
+    var p = TEST_PROJECTS[state.testProj] || TEST_PROJECTS.solid;
+    var item = p.name;
+    var unit = byId('simpleUnit').value.trim() || p.unit;
+    var date = byId('simpleDate').value || todayStr();
+    var jobs = [];
+    state.simpleRows.forEach(function (row) {
+      if (!row.sid || String(row.val).trim() === '') return;
+      var v = parseFloat(row.val);
+      if (isNaN(v)) return;
+      jobs.push({ name: row.name, val: v });
+    });
+    if (!jobs.length) { toast('至少填一个成绩：在名单里对应学生后面填成绩'); return; }
+    var skipped = state.simpleRows.length - jobs.length;
+    var btn = byId('simpleSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    var ok = 0, fail = 0;
+    function step(k) {
+      if (k >= jobs.length) {
+        btn.disabled = false;
+        btn.textContent = '保存这些成绩';
+        state.simpleRows.forEach(function (row) { row.val = ''; });
+        renderSimpleRows();
+        loadRecs();
+        toast(fail ? ('已保存 ' + ok + ' 条，失败 ' + fail + ' 条') : ('已保存 ' + ok + ' 条 ' + item + ' 成绩' + (skipped ? '，跳过 ' + skipped + ' 人' : '')));
+        return;
+      }
+      var j = jobs[k];
+      btn.textContent = '保存中 ' + (k + 1) + '/' + jobs.length;
+      writeGradeOne(j.name, '体育', item, j.val, unit, date, '体考测试')
+        .then(function () { ok++; })
+        .catch(function (err) { fail++; console.error('[database] 体考成绩保存失败', err); })
+        .then(function () { step(k + 1); });
+    }
+    step(0);
+  }
+  function setTestProject(p) {
+    if (!TEST_PROJECTS[p]) p = 'run';
+    state.testProj = p;
+    var picks = document.querySelectorAll('#projPicks .proj-pick');
+    for (var i = 0; i < picks.length; i++) {
+      picks[i].className = 'proj-pick' + (picks[i].getAttribute('data-p') === p ? ' on' : '');
+    }
+    var isRun = p === 'run';
+    byId('runTestPanel').style.display = isRun ? '' : 'none';
+    byId('simpleTestPanel').style.display = isRun ? 'none' : '';
+    var meta = TEST_PROJECTS[p];
+    txt(byId('testTopSub'), '当前：' + meta.name);
+    if (!isRun) {
+      txt(byId('simpleProjName'), meta.name);
+      byId('simpleUnit').value = meta.unit;
+      buildSimpleRows(true);
+      renderSimpleRows();
+    }
+  }
+  function initTest() {
+    byId('runTestDate').value = todayStr();
+    byId('simpleDate').value = todayStr();
+    swPaint();
+    renderLaps();
+    setTestProject('run');
+  }
+
+  /* ---------- 班级大屏 ---------- */
+  function boardTheme(name) {
+    var T = {
+      fresh:{bg:'#f2fbf7',fg:'#123b2d',sub:'#4f8f78',ac:'#0f9d76',gold:'#e0a636',card:'rgba(15,157,118,.09)',bars:['#0f9d76','#4bbf9a','#f0b429','#e5844c']},
+      red:{bg:'#a3121a',fg:'#fff3d0',sub:'#ffd77a',ac:'#ffd76a',gold:'#ffe9a8',card:'rgba(255,255,255,.12)',bars:['#ffe9a8','#ffd76a','#f7b955','#f08a5d']},
+      night:{bg:'#0a1733',fg:'#eaf1ff',sub:'#9db4e6',ac:'#ffd76a',gold:'#ffe9a8',card:'rgba(255,255,255,.08)',bars:['#ffd76a','#7cc4ff','#9d8cff','#5fd0b6']},
+      water:{bg:'#fff6ea',fg:'#5a3a2a',sub:'#a9775a',ac:'#e07a4a',gold:'#e8a33d',card:'rgba(224,122,74,.09)',bars:['#e07a4a','#e8a33d','#86b98a','#7aa7c7']}
+    };
+    return T[name] || T.fresh;
+  }
+  function boardScoreList() {
+    var list = gradeRows().map(function (r) {
+      return { name: studentName(r), val: scoreOf(r), gender: genderTextOf(r) };
+    }).filter(function (o) { return o.val > 0; });
+    list.sort(function (a, b) { return b.val - a.val; });
+    var rank = 0, last = null;
+    list.forEach(function (o, i) {
+      if (last === null || Math.abs(o.val - last) > 0.0001) { rank = i + 1; last = o.val; }
+      o.rank = rank;
+    });
+    return list;
+  }
+  function boardPickItem(subject) {
+    var list = recItemList(subject).list, sel = state.boardItem;
+    if (sel && list.some(function (o) { return o.name === sel; })) return sel;
+    var all = recsOf(subject).filter(function (r) { return num(r[G_VAL]) !== null; });
+    return all.length ? recItemOf(all[0]) : (list.length ? list[0].name : '');
+  }
+  function boardBatchData(subject, item) {
+    var all = recsOf(subject).filter(function (r) {
+      return recItemOf(r) === item && num(r[G_VAL]) !== null;
+    });
+    if (!all.length) return null;
+    var byDate = {}, keys = [];
+    all.forEach(function (r) {
+      var d = fmtDay(r[G_DATE]) || '';
+      if (!byDate[d]) { byDate[d] = []; keys.push(d); }
+      byDate[d].push(r);
+    });
+    keys.sort();
+    var unit = String(all[0][G_UNIT] || '');
+    var lower = isLowerBetter(item, unit);
+    var rounds = keys.map(function (d) {
+      var seen = {}, list = [];
+      byDate[d].forEach(function (r) {
+        var nm = String(r[G_STU] || '').trim();
+        if (!nm) return;
+        if (seen[nm]) { list[seen[nm] - 1] = r; return; }
+        seen[nm] = list.length + 1; list.push(r);
+      });
+      list.sort(function (a, b) {
+        var df = num(a[G_VAL]) - num(b[G_VAL]);
+        return lower ? df : -df;
+      });
+      var rows = [], rank = 0, last = null, sum = 0;
+      list.forEach(function (r, i) {
+        var v = num(r[G_VAL]);
+        if (last === null || Math.abs(v - last) > 0.0001) { rank = i + 1; last = v; }
+        rows.push({ name: String(r[G_STU] || '').trim(), val: v, rank: rank });
+        sum += v;
+      });
+      return { date: d, n: rows.length, avg: rows.length ? sum / rows.length : 0, rows: rows };
+    });
+    return { subject: subject, item: item, unit: unit, lower: lower, rounds: rounds };
+  }
+  function boardProgressStars(batch) {
+    if (!batch || batch.rounds.length < 2) return [];
+    var first = batch.rounds[0], last = batch.rounds[batch.rounds.length - 1], out = [];
+    last.rows.forEach(function (r) {
+      var f = null;
+      first.rows.forEach(function (x) { if (x.name === r.name) f = x; });
+      if (!f) return;
+      var gain = f.rank - r.rank;
+      if (gain > 0) out.push({ name: r.name, val: gain, sub: '第' + f.rank + '名 → 第' + r.rank + '名' });
+    });
+    out.sort(function (a, b) { return b.val - a.val; });
+    return out.slice(0, 3);
+  }
+  function boardSegs(round, lower) {
+    var vals = round.rows.map(function (r) { return r.val; });
+    if (!vals.length) return [];
+    var mini = Math.min.apply(null, vals), maxi = Math.max.apply(null, vals), span = maxi - mini;
+    var c1 = mini + span / 4, c2 = mini + span / 2, c3 = mini + span * 3 / 4;
+    var labels = lower ? ['最快', '较快', '中等', '加油'] : ['优秀', '良好', '达标', '加油'];
+    var counts = [0, 0, 0, 0];
+    vals.forEach(function (v) {
+      if (v <= c1) counts[0]++;
+      else if (v <= c2) counts[1]++;
+      else if (v <= c3) counts[2]++;
+      else counts[3]++;
+    });
+    return counts.map(function (n, i) {
+      return { label: labels[i], n: n, pct: Math.round(n / vals.length * 100) };
+    });
+  }
+  function boardWrap(theme, kicker, title, sub, body) {
+    return '<div class="board-slide" style="background:' + theme.bg + ';color:' + theme.fg + '">' +
+      (kicker ? '<div class="bs-kicker" style="color:' + theme.sub + '">' + escapeHtml(kicker) + '</div>' : '') +
+      (title ? '<div class="bs-title">' + escapeHtml(title) + '</div>' : '') +
+      (sub ? '<div class="bs-sub" style="color:' + theme.sub + '">' + escapeHtml(sub) + '</div>' : '') +
+      body + '</div>';
+  }
+  function boardPodiumHtml(list, theme, fmt, unitLabel) {
+    if (!list.length) return '<div class="board-empty">暂无数据</div>';
+    var order = [1, 0, 2], met = ['second', 'first', 'third'];
+    var medal = ['#cbd5e1', theme.gold, '#d99a5b'], html = '<div class="board-podium">';
+    order.forEach(function (idx, pos) {
+      if (!list[idx]) return;
+      var o = list[idx];
+      var hgt = pos === 0 ? 82 : (pos === 2 ? 70 : 100);
+      html += '<div class="board-pod ' + met[pos] + '"' + (pos !== 1 ? ' style="height:' + hgt + '%"' : '') + '>' +
+        '<div class="pd-av" style="background:' + theme.ac + ';color:' + theme.bg + '">' + escapeHtml(o.name.charAt(0)) + '</div>' +
+        '<div class="pd-nm">' + escapeHtml(o.name) + '</div>' +
+        '<div class="pd-v" style="color:' + theme.sub + '">' + (fmt ? fmt(o.val) : escapeHtml(String(o.val))) + escapeHtml(unitLabel || '') + '</div>' +
+        '<div class="pd-base" style="background:' + medal[pos] + ';color:' + theme.bg + '">' + (o.rank || (pos + 1)) + '</div>' +
+        '</div>';
+    });
+    return html + '</div>';
+  }
+  function boardListHtml(list, theme, fmt, max, unitLabel) {
+    if (!list.length) return '<div class="board-empty">暂无数据</div>';
+    var html = '<div class="board-list">';
+    list.slice(0, max || 10).forEach(function (o, i) {
+      html += '<div class="board-li" style="background:' + theme.card + '">' +
+        '<span class="bl-rk" style="color:' + theme.gold + '">' + (o.rank || i + 1) + '</span>' +
+        '<span class="bl-nm">' + escapeHtml(o.name) + (o.sub ? '<span style="opacity:.65;font-size:.8em"> · ' + escapeHtml(o.sub) + '</span>' : '') + '</span>' +
+        '<span class="bl-v">' + (fmt ? fmt(o.val) : escapeHtml(String(o.val))) + escapeHtml(unitLabel || '') + '</span>' +
+        '</div>';
+    });
+    return html + '</div>';
+  }
+  function boardStatsHtml(stats, theme) {
+    return '<div class="board-grid cols2">' + stats.map(function (s) {
+      return '<div class="board-card" style="background:' + theme.card + '">' +
+        '<div class="bc-h" style="color:' + theme.sub + '">' + escapeHtml(s.label) + '</div>' +
+        '<div class="bc-v">' + escapeHtml(s.value) + '</div>' +
+        (s.sub ? '<div class="bc-s" style="color:' + theme.sub + '">' + escapeHtml(s.sub) + '</div>' : '') +
+        '</div>';
+    }).join('') + '</div>';
+  }
+  function boardBarsHtml(segs, theme) {
+    return '<div class="board-bars">' + segs.map(function (s, i) {
+      return '<div class="board-bar"><span class="bb-lb" style="color:' + theme.sub + '">' + escapeHtml(s.label) + '</span>' +
+        '<span class="bb-track" style="display:block"><span class="bb-fill" style="display:block;width:' + s.pct + '%;background:' + theme.bars[i % theme.bars.length] + '"></span></span>' +
+        '<span class="bb-n">' + s.n + ' 人</span></div>';
+    }).join('') + '</div>';
+  }
+  function boardKbItems() {
+    return state.kb.filter(function (k) { return k.attach && (k.attach.data || k.attach.text); });
+  }
+  function boardKbSync() {
+    var bar = byId('boardKbBar');
+    if (bar) bar.style.display = state.boardType === 'kb' ? 'flex' : 'none';
+    var sel = byId('boardKbSel');
+    if (!sel || state.boardType !== 'kb') return;
+    var items = boardKbItems();
+    var opts = '<option value="__all">全部资料（轮播）</option>' + items.map(function (k) {
+      return '<option value="' + escapeHtml(k.id) + '">' + escapeHtml(k.title) + '</option>';
+    }).join('');
+    if (sel.innerHTML !== opts) sel.innerHTML = opts;
+    var ok = state.boardKbId === '__all' || items.some(function (k) { return k.id === state.boardKbId; });
+    if (!ok) state.boardKbId = '__all';
+    sel.value = state.boardKbId;
+  }
+  function buildKbSlides() {
+    var th = boardTheme(state.boardStyle);
+    var items = boardKbItems();
+    if (state.boardKbId !== '__all') {
+      items = items.filter(function (k) { return k.id === state.boardKbId; });
+    }
+    if (!items.length) {
+      return [boardWrap(th, '知识库', '还没有可展示的资料',
+        '到「知识库」新增资料时上传手机里的图片或文件',
+        '<div class="board-empty">上传后点资料卡片的「上屏」，就能在这里全屏展示</div>')];
+    }
+    var slides = [boardWrap(th, '知识库 · 教学资料', '资料上屏',
+      '共 ' + items.length + ' 份资料 · 可全屏放映 / 自动轮播',
+      '<div class="board-doc-cover">点「上一页 / 下一页」逐份查看</div>')];
+    items.forEach(function (k) {
+      var a = k.attach, body = '';
+      var imgUrl = a.kind === 'image' ? (a.data || KB_URL_CACHE[a.attachmentId] || '') : '';
+      if (a.kind === 'image' && imgUrl) {
+        body = '<div class="board-doc-img"><img src="' + imgUrl + '" alt="' + escapeHtml(k.title) + '"></div>';
+      } else if (a.kind === 'image') {
+        body = '<div class="board-empty">图片地址加载中，稍候或重新点「上屏」</div>';
+      } else if (a.kind === 'text' && a.text) {
+        body = '<pre class="board-doc-text">' + escapeHtml(a.text.slice(0, 2000)) + '</pre>';
+      } else if (a.kind === 'pdf') {
+        var pdfUrl = KB_URL_CACHE[a.attachmentId] || '';
+        body = '<div class="board-doc-pdf">PDF：' + escapeHtml(a.name) + '</div>' +
+          (pdfUrl ? '<iframe class="board-doc-frame" src="' + pdfUrl + '" title="' + escapeHtml(k.title) + '"></iframe>' : '<div class="board-empty">PDF 地址加载中，稍候或重新点「上屏」</div>');
+      } else {
+        body = '<div class="board-empty">文件：' + escapeHtml(a.name) + '<br>请在「知识库」点「预览」查看或下载</div>';
+      }
+      slides.push('<div class="board-slide" style="background:' + th.bg + ';color:' + th.fg + '">' +
+        '<div class="bs-kicker" style="color:' + th.sub + '">' + escapeHtml(k.cat) + ' · ' + escapeHtml(k.date || '') + '</div>' +
+        '<div class="bs-title">' + escapeHtml(k.title) + '</div>' + body + '</div>');
+    });
+    return slides;
+  }
+  // 进步之星：按当前选择返回要对比的轮次索引（升序，2~3 个）
+  function boardCmpSel(his) {
+    var n = his && his.rounds ? his.rounds.length : 0;
+    if (n < 2) return [];
+    var mode = state.boardCmpMode || 'last', idx = [];
+    if (mode === 'custom') {
+      var keys = state.boardCmpKeys || [];
+      for (var i = 0; i < n; i++) {
+        if (keys.indexOf(his.rounds[i].item + '|' + his.rounds[i].date) >= 0) idx.push(i);
+      }
+      if (idx.length < 2) idx = [0, n - 1];
+      if (idx.length > 3) idx = idx.slice(0, 3);
+    } else if (mode === 'last3') {
+      for (var j = Math.max(0, n - 3); j < n; j++) idx.push(j);
+    } else {
+      idx = [0, n - 1];
+    }
+    return idx;
+  }
+  function renderBoardCmp() {
+    var bar = byId('boardCmpBar'), box = byId('boardCmpRounds'), tip = byId('boardCmpTip');
+    if (!bar || !box) return;
+    var show = state.boardType === 'progress';
+    bar.style.display = show ? 'flex' : 'none';
+    if (!show) return;
+    var his = historyOf(state.boardSubject);
+    var rounds = his ? his.rounds : [];
+    var modes = bar.querySelectorAll('.bc-mode');
+    for (var i = 0; i < modes.length; i++) {
+      modes[i].className = 'bc-mode' + (modes[i].getAttribute('data-cmp') === state.boardCmpMode ? ' on' : '');
+    }
+    var sel = boardCmpSel(his || { rounds: [] }), html = '';
+    if (!rounds.length) {
+      html = '<span class="bc-tip">该科目还没有历次成绩，录入两次以上后可选。</span>';
+    } else {
+      rounds.forEach(function (rd, i) {
+        var key = rd.item + '|' + rd.date, on = sel.indexOf(i) >= 0;
+        html += '<label class="bc-round' + (on ? ' on' : '') + '"><input type="checkbox" data-key="' +
+          escapeHtml(key) + '"' + (on ? ' checked' : '') + '>' + escapeHtml(rd.item) +
+          (rd.date ? ' · ' + escapeHtml(rd.date.slice(5)) : '') + '</label>';
+      });
+    }
+    box.innerHTML = html;
+    if (tip) {
+      tip.textContent = state.boardCmpMode === 'custom'
+        ? ('已勾选 ' + sel.length + ' 次；可勾选任意 2~3 次，按时间先后对比。')
+        : (state.boardCmpMode === 'last3' ? '最近三次对比，可在「自定义」里改选。' : '首末两次对比（首次与最近一次），可在「自定义」里改选。');
+    }
+  }
+  function buildBoardSlides() {
+    if (state.boardType === 'kb') return buildKbSlides();
+    var th = boardTheme(state.boardStyle);
+    var g = state.grade, type = state.boardType;
+    var scores = boardScoreList();
+    var subject = state.boardSubject;
+    var item = boardPickItem(subject);
+    var batch = item ? boardBatchData(subject, item) : null;
+    var latest = batch && batch.rounds.length ? batch.rounds[batch.rounds.length - 1] : null;
+    var valFmt = function (v) { return anaVal(v, batch ? batch.unit : '', batch ? batch.lower : false); };
+    var unitLabel = batch && batch.unit === '秒' ? '' : (batch ? batch.unit : '');
+    var typeName = type === 'honor' ? '班级荣誉' : type === 'report' ? '成绩汇报' : type === 'progress' ? '进步之星' : '班级日常';
+    var slides = [];
+    var cover = function (extra) {
+      return boardWrap(th, g + ' · 教学班', g + '班级风采', typeName + ' · ' + todayStr(),
+        '<div class="bs-sub" style="color:' + th.sub + '">' + (extra || (gradeRows().length + ' 名同学 · 每天进步一点点')) + '</div>');
+    };
+    slides.push(cover());
+
+    if (type === 'honor' || type === 'daily') {
+      slides.push(boardWrap(th, typeName, '光荣榜 · 积分前三', '课堂表现 · 累计积分',
+        boardPodiumHtml(scores, th, null, ' 分') + boardListHtml(scores, th, null, 8, ' 分')));
+      if (type === 'honor') {
+        var top = latest ? latest.rows.slice(0, 10) : [];
+        slides.push(boardWrap(th, typeName, (item || '成绩') + ' · 榜首风采', latest ? (latest.date + ' · ' + latest.n + ' 人') : '暂无成绩',
+          boardPodiumHtml(top, th, valFmt, unitLabel) + boardListHtml(top, th, valFmt, 8, unitLabel)));
+      }
+    }
+    if (type === 'report' || type === 'daily') {
+      if (latest) {
+        var vals = latest.rows.map(function (r) { return r.val; });
+        var hi = Math.max.apply(null, vals), lo = Math.min.apply(null, vals);
+        slides.push(boardWrap(th, typeName, (item || '成绩') + ' · 班级成绩情况', latest.date + ' · ' + latest.n + ' 人参考',
+          boardStatsHtml([
+            { label: '平均分', value: valFmt(latest.avg), sub: batch.unit || '' },
+            { label: '最高分', value: valFmt(hi), sub: batch.unit || '' },
+            { label: '最低分', value: valFmt(lo), sub: batch.unit || '' },
+            { label: '参考人数', value: String(latest.n), sub: '人' }
+          ], th)));
+        if (type === 'report') {
+          slides.push(boardWrap(th, typeName, (item || '成绩') + ' · 成绩分布', latest.date + ' · 按实际成绩分段',
+            boardBarsHtml(boardSegs(latest, batch.lower), th)));
+          slides.push(boardWrap(th, typeName, (item || '成绩') + ' · 光荣榜', latest.date,
+            boardListHtml(latest.rows, th, valFmt, 12, unitLabel)));
+        } else {
+          slides.push(boardWrap(th, typeName, (item || '成绩') + ' · 前三名', latest.date,
+            boardPodiumHtml(latest.rows, th, valFmt, unitLabel)));
+        }
+      }
+    }
+    if (type === 'progress') {
+      var his = historyOf(subject);
+      if (his && his.rounds.length >= 2) {
+        var hFmt = function (v) { return anaVal(v, his.unit, his.lower); };
+        var idx = boardCmpSel(his);                       // 选中的轮次索引（升序，2~3 个）
+        var picked = idx.map(function (i) { return his.rounds[i]; });
+        var cmpLabel = picked.map(function (rd) { return rd.item; }).join(' → ');
+        // 场次均分：只展示这次选中的测试
+        var stats = picked.map(function (rd) {
+          return { label: rd.item + ' · ' + rd.n + '人', value: hFmt(rd.avg), sub: rd.date || '' };
+        });
+        slides.push(boardWrap(th, typeName, subject + ' · 对比场次均分', cmpLabel,
+          boardStatsHtml(stats, th)));
+        // 进步之星：按所选场次的首末名次提升排序（三次时中间名次一起显示）
+        var stars = his.students.map(function (s) {
+          var seq = idx.map(function (i) { return s.ranks[i]; });
+          if (seq.some(function (r) { return r === null || r === undefined; })) return null;
+          var gain = seq[0] - seq[seq.length - 1];
+          if (gain <= 0) return null;
+          return { name: s.name, val: gain,
+            sub: seq.map(function (r) { return '第' + r + '名'; }).join('→'),
+            rank: seq[seq.length - 1] };
+        }).filter(function (x) { return !!x; }).sort(function (a, b) { return b.val - a.val; });
+        if (stars.length) {
+          slides.push(boardWrap(th, typeName, '进步之星', cmpLabel + ' · 名次提升最多',
+            boardPodiumHtml(stars, th, function (v) { return '↑' + v; }, ' 名') +
+            boardListHtml(stars, th, function (v) { return '↑' + v; }, 6, ' 名')));
+        }
+        // 名次对比矩阵：按所选场次的名次序列
+        var cmp = his.students.map(function (s) {
+          var seq = idx.map(function (i) { return s.ranks[i]; });
+          if (seq.some(function (r) { return r === null || r === undefined; })) return null;
+          return { name: s.name, val: seq[seq.length - 1],
+            sub: seq.map(function (r) { return '第' + r; }).join('→') + '名',
+            rank: seq[seq.length - 1] };
+        }).filter(function (x) { return !!x; }).slice(0, 10);
+        slides.push(boardWrap(th, typeName, '名次对比', cmpLabel,
+          boardListHtml(cmp, th, function (v) { return '第' + v + '名'; }, 10, '')));
+      } else {
+        slides.push(boardWrap(th, typeName, '还没有历次成绩', '录满两次以上测试后，这里会自动对比进步',
+          '<div class="board-empty">先到「成绩」页录入两次以上测试成绩</div>'));
+      }
+    }
+    if (slides.length < 2) {
+      slides.push(boardWrap(th, typeName, '继续加油', '每天进步一点点',
+        '<div class="bs-sub" style="color:' + th.sub + '">把成绩和积分录进工作台，这里会自动生成榜单</div>'));
+    }
+    return slides;
+  }
+  function renderBoard() {
+    var stage = byId('boardStage');
+    if (!stage) return;
+    boardKbSync();
+    renderBoardCmp();
+    state.boardSlides = state.boardType === 'kb' ? buildKbSlides() : buildBoardSlides();
+    state.boardIdx = 0;
+    var html = state.boardSlides.map(function (s, i) {
+      return s.replace('class="board-slide"', 'class="board-slide' + (i === 0 ? ' on' : '') + '"');
+    }).join('');
+    stage.innerHTML = html;
+    var dots = byId('boardDots');
+    if (dots) dots.innerHTML = state.boardSlides.map(function (_, i) {
+      return '<i' + (i === 0 ? ' class="on"' : '') + ' data-bd="' + i + '"></i>';
+    }).join('');
+    var sel = byId('boardItem');
+    if (sel) {
+      var list = recItemList(state.boardSubject).list;
+      var opts = '<option value="">最新一次</option>' + list.map(function (o) {
+        return '<option value="' + escapeHtml(o.name) + '">' + escapeHtml(o.name) + '</option>';
+      }).join('');
+      if (sel.innerHTML !== opts) sel.innerHTML = opts;
+      sel.value = state.boardItem || '';
+    }
+    var bs = byId('boardSubject');
+    if (bs) bs.value = state.boardSubject;
+    var bt = byId('boardType');
+    if (bt) bt.value = state.boardType;
+    var by = byId('boardStyle');
+    if (by) by.value = state.boardStyle;
+    var sub = state.boardType === 'kb'
+      ? '知识库资料 · ' + boardKbItems().length + ' 份 · ' + state.boardSlides.length + ' 页'
+      : gName() + ' · ' + gradeRows().length + ' 人 · ' + state.boardSlides.length + ' 页';
+    txt(byId('boardSub'), sub);
+  }
+  function gName() { return state.grade; }
+  function boardGo(i) {
+    var n = state.boardSlides.length;
+    if (!n) return;
+    state.boardIdx = ((i % n) + n) % n;
+    var slides = byId('boardStage').querySelectorAll('.board-slide');
+    for (var k = 0; k < slides.length; k++) {
+      slides[k].className = 'board-slide' + (k === state.boardIdx ? ' on' : '');
+    }
+    var dots = byId('boardDots').querySelectorAll('i');
+    for (var d = 0; d < dots.length; d++) dots[d].className = (d === state.boardIdx ? 'on' : '');
+  }
+  function boardToggleRotate() {
+    if (state.boardTick) {
+      clearInterval(state.boardTick); state.boardTick = null; state.boardRotate = false;
+      toast('已停止轮播');
+    } else {
+      if (state.boardSlides.length < 2) { toast('至少两页才能轮播'); return; }
+      state.boardRotate = true;
+      state.boardTick = setInterval(function () { boardGo(state.boardIdx + 1); }, 6000);
+      toast('每 6 秒自动翻页');
+    }
+    var b = byId('boardRotate');
+    if (b) b.className = 'board-btn' + (state.boardRotate ? ' on' : '');
+  }
+  function boardFullscreen() {
+    document.body.classList.add('boardplay');
+    var el = document.documentElement, req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req) {
+      try { var p = req.call(el); if (p && p.catch) p.catch(function () { toast('浏览器按 F11 全屏'); }); }
+      catch (e) { toast('浏览器按 F11 全屏'); }
+    } else toast('浏览器按 F11 全屏');
+  }
+  function boardFillItems() {
+    var sel = byId('boardItem');
+    if (!sel) return;
+    var list = recItemList(state.boardSubject).list;
+    var opts = '<option value="">最新一次</option>' + list.map(function (o) {
+      return '<option value="' + escapeHtml(o.name) + '">' + escapeHtml(o.name) + '</option>';
+    }).join('');
+    sel.innerHTML = opts;
+    sel.value = state.boardItem && list.some(function (o) { return o.name === state.boardItem; }) ? state.boardItem : '';
+  }
+  function boardRoundRect(g, x, y, w, h, r, color) {
+    g.fillStyle = color; g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath(); g.fill();
+  }
+  function boardExportPng() {
+    var sl = byId('boardStage').querySelector('.board-slide.on');
+    if (!sl) { toast('还没有可导出的页面'); return; }
+    try {
+      var imgs = sl.querySelectorAll('.board-doc-img img');
+      var pending = imgs.length, done = 0;
+      var go = function () { if (++done >= pending) draw(); };
+      var draw = function () {
+      var th = boardTheme(state.boardStyle);
+      var c = document.createElement('canvas');
+      c.width = 1920; c.height = 1080;
+      var g = c.getContext('2d');
+      g.fillStyle = th.bg; g.fillRect(0, 0, 1920, 1080);
+      g.textAlign = 'center'; g.textBaseline = 'middle';
+      var FONT = '-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif';
+      function put(t, x, y, size, color, weight) {
+        g.font = (weight || '700') + ' ' + size + 'px ' + FONT;
+        g.fillStyle = color; g.fillText(String(t == null ? '' : t), x, y);
+      }
+      function tx(sel) { var e = sl.querySelector(sel); return e ? e.textContent.trim() : ''; }
+      var y = 110;
+      if (tx('.bs-kicker')) { put(tx('.bs-kicker'), 960, y, 30, th.sub); y += 70; }
+      if (tx('.bs-title')) { put(tx('.bs-title'), 960, y, 78, th.fg, '800'); y += 95; }
+      if (tx('.bs-sub')) { put(tx('.bs-sub'), 960, y, 32, th.sub); y += 70; }
+      var top = y + 20;
+      var docImg = sl.querySelector('.board-doc-img img');
+      var docTxt = sl.querySelector('.board-doc-text');
+      var docCover = sl.querySelector('.board-doc-cover');
+      var docPdf = sl.querySelector('.board-doc-pdf');
+      var pods = sl.querySelectorAll('.board-pod');
+      if (docImg && docImg.naturalWidth) {
+        var maxW = 1720, maxH = 1010 - top;
+        var sc = Math.min(maxW / docImg.naturalWidth, maxH / docImg.naturalHeight);
+        var dw = docImg.naturalWidth * sc, dh = docImg.naturalHeight * sc;
+        boardRoundRect(g, (1920 - dw) / 2 - 8, top + (maxH - dh) / 2 - 8, dw + 16, dh + 16, 12, th.card);
+        g.drawImage(docImg, (1920 - dw) / 2, top + (maxH - dh) / 2, dw, dh);
+      } else if (docTxt) {
+        g.textAlign = 'left';
+        var lines = String(docTxt.textContent || '').split('\n').slice(0, 18);
+        var fs = lines.length > 12 ? 28 : 34;
+        var lh = fs + 16, startY = top + Math.max(40, (1010 - top - lines.length * lh) / 2);
+        g.font = '600 ' + fs + 'px ' + FONT;
+        g.fillStyle = th.fg;
+        for (var dl = 0; dl < lines.length; dl++) g.fillText(lines[dl], 140, startY + dl * lh + fs / 2, 1640);
+        g.textAlign = 'center';
+      } else if (docPdf) {
+        put(docPdf.textContent.trim(), 960, top + 150, 44, th.fg, '700');
+        put('PDF 请在大屏直接查看，导出图片保留标题', 960, top + 230, 30, th.sub, '600');
+      } else if (docCover) {
+        put('点「上一页 / 下一页」逐份查看', 960, top + 200, 36, th.sub, '600');
+      } else if (pods.length) {
+        var pw = 460, gap = 30, x0 = (1920 - (pods.length * pw + (pods.length - 1) * gap)) / 2;
+        for (var i = 0; i < pods.length; i++) {
+          var p = pods[i], hh = i === 1 ? 420 : (i === 0 ? 340 : 290);
+          var px = x0 + i * (pw + gap), py = 1000 - hh;
+          boardRoundRect(g, px, py, pw, hh, 16, i === 1 ? th.gold : (i === 0 ? '#cbd5e1' : '#d99a5b'));
+          var av = p.querySelector('.pd-av');
+          g.beginPath(); g.arc(px + pw / 2, py - 72, 54, 0, Math.PI * 2);
+          g.fillStyle = th.ac; g.fill();
+          put(av ? av.textContent.trim() : '', px + pw / 2, py - 72, 46, th.bg, '800');
+          put(p.querySelector('.pd-nm') ? p.querySelector('.pd-nm').textContent.trim() : '', px + pw / 2, py + 52, 38, th.bg, '800');
+          put(p.querySelector('.pd-v') ? p.querySelector('.pd-v').textContent.trim() : '', px + pw / 2, py + 104, 30, th.bg, '700');
+          put(p.querySelector('.pd-base') ? p.querySelector('.pd-base').textContent.trim() : '', px + pw / 2, py + 170, 62, th.bg, '800');
+        }
+      } else {
+        var cards = sl.querySelectorAll('.board-card');
+        var lis = sl.querySelectorAll('.board-li');
+        var bars = sl.querySelectorAll('.board-bar');
+        var empty = sl.querySelector('.board-empty');
+        if (cards.length) {
+          var cw = (1920 - 200) / 2, ch = 200;
+          for (var ci = 0; ci < cards.length; ci++) {
+            var cx = 80 + (ci % 2) * (cw + 40), cy = top + Math.floor(ci / 2) * (ch + 30);
+            boardRoundRect(g, cx, cy, cw, ch, 20, th.card);
+            g.textAlign = 'left';
+            put(cards[ci].querySelector('.bc-h') ? cards[ci].querySelector('.bc-h').textContent.trim() : '', cx + 32, cy + 46, 28, th.sub);
+            put(cards[ci].querySelector('.bc-v') ? cards[ci].querySelector('.bc-v').textContent.trim() : '', cx + 32, cy + 110, 64, th.fg, '800');
+            if (cards[ci].querySelector('.bc-s')) put(cards[ci].querySelector('.bc-s').textContent.trim(), cx + 32, cy + 168, 24, th.sub);
+            g.textAlign = 'center';
+          }
+        } else if (lis.length) {
+          var lh = Math.min(74, (1010 - top) / lis.length);
+          for (var li = 0; li < lis.length; li++) {
+            var ly = top + li * (lh + 8);
+            boardRoundRect(g, 60, ly, 1800, lh, 12, th.card);
+            g.textAlign = 'left';
+            put(lis[li].querySelector('.bl-rk') ? lis[li].querySelector('.bl-rk').textContent.trim() : '', 100, ly + lh / 2, 32, th.gold, '800');
+            put(lis[li].querySelector('.bl-nm') ? lis[li].querySelector('.bl-nm').textContent.trim() : '', 190, ly + lh / 2, 32, th.fg, '700');
+            g.textAlign = 'right';
+            put(lis[li].querySelector('.bl-v') ? lis[li].querySelector('.bl-v').textContent.trim() : '', 1820, ly + lh / 2, 32, th.fg, '800');
+            g.textAlign = 'center';
+          }
+        } else if (bars.length) {
+          var bh = 90;
+          for (var bi = 0; bi < bars.length; bi++) {
+            var by = top + bi * (bh + 20);
+            g.textAlign = 'right';
+            put(bars[bi].querySelector('.bb-lb') ? bars[bi].querySelector('.bb-lb').textContent.trim() : '', 420, by + bh / 2, 28, th.sub);
+            boardRoundRect(g, 450, by + 18, 1300, bh - 36, 14, 'rgba(255,255,255,.14)');
+            var fl = bars[bi].querySelector('.bb-fill');
+            var pct = fl ? parseInt(fl.style.width, 10) || 0 : 0;
+            if (pct > 0) boardRoundRect(g, 450, by + 18, Math.max(24, 1300 * pct / 100), bh - 36, 14, th.bars[bi % th.bars.length]);
+            g.textAlign = 'left';
+            put(bars[bi].querySelector('.bb-n') ? bars[bi].querySelector('.bb-n').textContent.trim() : '', 1780, by + bh / 2, 28, th.fg, '700');
+            g.textAlign = 'center';
+          }
+        } else if (empty) {
+          put(empty.textContent.trim(), 960, 560, 40, th.sub, '700');
+        }
+      }
+      c.toBlob(function (b) {
+        if (!b) { toast('导出失败，可截图代替'); return; }
+        var url = URL.createObjectURL(b);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = state.grade + '_班级大屏_' + (state.boardIdx + 1) + '.png';
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+        toast('已导出当前页图片');
+      }, 'image/png');
+      };
+      if (!pending) draw();
+      else {
+        for (var qi = 0; qi < imgs.length; qi++) {
+          var qim = imgs[qi];
+          if (qim.complete && qim.naturalWidth) go();
+          else { qim.onload = go; qim.onerror = go; }
+        }
+      }
+    } catch (e) { toast('导出失败，可截图代替'); console.error('[board] export', e); }
+  }
+
+  /* ---------- 业务动作 · 成绩记录 ---------- */
+  function rowById(id) {
+    for (var i = 0; i < state.rows.length; i++) {
+      if (state.rows[i]._id === id) return state.rows[i];
+    }
+    return null;
+  }
+
+  function gradePayload(name, subject, item, val, unit, date, note) {
+    var props = {};
+    props[G_STU] = { text: name };
+    props[G_SUB] = { select: subject };
+    props[G_ITEM] = { text: item };
+    props[G_VAL] = { number: val };
+    if (unit) props[G_UNIT] = { text: unit };
+    if (date) props[G_DATE] = { date: date };
+    if (note) props[G_NOTE] = { text: note };
+    return props;
+  }
+
+  function findRecId(name, subject, item, date) {
+    var hit = '';
+    state.recs.forEach(function (rc) {
+      if (hit) return;
+      if ((rc[G_SUB] || '') !== subject) return;
+      if ((rc[G_ITEM] || '') !== item) return;
+      if ((rc[G_STU] || '') !== name) return;
+      if (fmtDay(rc[G_DATE]) !== date) return;
+      hit = rc._id;
+    });
+    return hit;
+  }
+
+  function saveGrade() {
+    if (!db) { toast('本机存储异常，无法保存'); return; }
+    var sid = byId('gStudent').value;
+    var row = sid ? rowById(sid) : null;
+    if (!row) { toast('先选择学生'); return; }
+    var item = byId('gItem').value.trim();
+    var val = parseFloat(byId('gScore').value);
+    if (!item) { toast('先填写项目'); return; }
+    if (isNaN(val)) { toast('成绩要填数字'); return; }
+    var unit = byId('gUnit').value.trim();
+    var date = byId('gDate').value || todayStr();
+    var note = byId('gNote').value.trim();
+    var btn = byId('gSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    var existId = findRecId(studentName(row), state.gradeSubject, item, date);
+    var props = gradePayload(studentName(row), state.gradeSubject, item, val, unit, date, note);
+    var req = existId
+      ? db.updateRecord({ databaseId: DB_GRADE, recordId: existId, properties: props })
+      : db.addRecord({ databaseId: DB_GRADE, properties: props });
+    req.then(function () {
+      toast(studentName(row) + ' ' + item + ' ' + val + (unit || '') + ' 已保存');
+      byId('gScore').value = '';
+      byId('gNote').value = '';
+      state.recItem = item;
+      loadRecs();
+    }).catch(function (err) {
+      console.error('[database] 成绩保存失败', err);
+      toast('保存失败，请检查网络后重试');
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '保存这一条';
+    });
+  }
+
+  function saveBatch() {
+    if (!db) { toast('本机存储异常，无法保存'); return; }
+    var item = byId('gItem').value.trim();
+    if (!item) { toast('先填写项目名称'); return; }
+    var unit = byId('gUnit').value.trim();
+    var date = byId('gDate').value || todayStr();
+    var jobs = [];
+    var inputs = document.querySelectorAll('#batchBody input');
+    for (var i = 0; i < inputs.length; i++) {
+      var el = inputs[i];
+      var raw = el.value.trim();
+      if (raw === '') continue;
+      var v = parseFloat(raw);
+      if (isNaN(v)) continue;
+      var r = rowById(el.getAttribute('data-sid'));
+      if (!r) continue;
+      jobs.push({ id: el.getAttribute('data-rec') || '', name: studentName(r), val: v });
+    }
+    if (!jobs.length) { toast('还没有填写任何成绩'); return; }
+    var btn = byId('batchSave');
+    btn.disabled = true;
+    var ok = 0, fail = 0;
+    function step(k) {
+      if (k >= jobs.length) {
+        btn.disabled = false;
+        btn.textContent = '保存全部';
+        if (fail) toast('已保存 ' + ok + ' 条，失败 ' + fail + ' 条');
+        else toast('已保存 ' + ok + ' 条 ' + item + ' 成绩');
+        state.recItem = item;
+        loadRecs();
+        return;
+      }
+      var j = jobs[k];
+      btn.textContent = '保存中 ' + (k + 1) + '/' + jobs.length;
+      var props = gradePayload(j.name, state.gradeSubject, item, j.val, unit, date, '');
+      var req = j.id
+        ? db.updateRecord({ databaseId: DB_GRADE, recordId: j.id, properties: props })
+        : db.addRecord({ databaseId: DB_GRADE, properties: props });
+      req.then(function () { ok++; })
+        .catch(function (err) { fail++; console.error('[database] 成绩保存失败', err); })
+        .then(function () { step(k + 1); });
+    }
+    step(0);
+  }
+
+  /* ---------- 业务动作 · 成绩计入总积分 ---------- */
+  var COUNTED_TAG = '已计入积分';
+
+  function countRatioInfo() {
+    var sel = byId('gCountRatio');
+    if (!sel) return { factor: 1 / 3, label: '1/3' };
+    var op = sel.options[sel.selectedIndex];
+    return { factor: parseFloat(sel.value) || 1 / 3, label: op ? (op.getAttribute('data-short') || '') : '1/3' };
+  }
+
+  function countButtonText() {
+    var r = countRatioInfo();
+    return '按 ' + r.label + ' 计入总积分';
+  }
+
+  function countGradesIntoPoints() {
+    if (!db) { toast('本机存储异常'); return; }
+    var subject = state.gradeSubject;
+    var item = byId('gItem').value.trim();
+    var date = byId('gDate').value || todayStr();
+    if (!item) { toast('先填项目名称'); return; }
+
+    var names = gradeNames();
+    var list = [];
+    state.recs.forEach(function (rc) {
+      if ((rc[G_SUB] || '') !== subject) return;
+      if (names[String(rc[G_STU] || '').trim()] !== 1) return;
+      if ((rc[G_ITEM] || '') !== item) return;
+      if (fmtDay(rc[G_DATE]) !== date) return;
+      if (num(rc[G_VAL]) === null) return;
+      list.push(rc);
+    });
+    if (!list.length) { toast('没找到 ' + subject + '·' + item + '（' + date + '）的成绩'); return; }
+
+    var fresh = list.filter(function (rc) { return String(rc[G_NOTE] || '').indexOf(COUNTED_TAG) === -1; });
+    if (!fresh.length) { toast('这次成绩已经计入过了（' + list.length + ' 人）'); return; }
+
+    var total = 0;
+    fresh.forEach(function (rc) { total += num(rc[G_VAL]); });
+    var ratio = countRatioInfo();
+    var pointsOf = function (v) { return Math.round(num(v) * ratio.factor); };
+    var totalAdd = 0;
+    fresh.forEach(function (r) { totalAdd += pointsOf(r[G_VAL]); });
+    var ask = '把 ' + subject + '·' + item + '（' + date + '）\n共 ' + fresh.length + ' 人的成绩按 ' + ratio.label +
+      ' 计入总积分？\n原始合计 ' + Math.round(total) + ' 分 → 实际计入 ' +
+      totalAdd + ' 分（每人四舍五入取整，不保留小数）';
+    if (!window.confirm(ask)) return;
+
+    var label = (subject === '体育' ? '' : subject) + item;
+    var btn = byId('gCount');
+    if (btn) { btn.disabled = true; btn.textContent = '计入中 0/' + fresh.length; }
+
+    var ok = 0, fail = 0;
+    function step(k) {
+      if (k >= fresh.length) {
+        if (btn) { btn.disabled = false; btn.textContent = countButtonText(); }
+        refreshAll();
+        toast(fail ? ('已计入 ' + ok + ' 人，失败 ' + fail + ' 人')
+          : ('已把 ' + ok + ' 人的 ' + label + ' 按 ' + ratio.label + ' 计入总积分'));
+        loadRecs();
+        loadAll(true);
+        return;
+      }
+      var rc = fresh[k];
+      var val = num(rc[G_VAL]);
+      var row = null;
+      gradeRows().forEach(function (r) { if (studentName(r) === (rc[G_STU] || '')) row = r; });
+      if (!row) { fail++; step(k + 1); return; }
+      var points = pointsOf(val);
+      var flow = parseFlow(row);
+      flow.push({ t: flowStamp(flow), v: points, r: label + '·计入' + ratio.label, d: date });
+      row[F_SCORE] = scoreOf(row) + points;
+      row[F_FLOW] = JSON.stringify(flow);
+      var note = String(rc[G_NOTE] || '').trim();
+      var newNote = (note ? note + ' ' : '') + COUNTED_TAG + '(' + ratio.label + ')';
+      rc[G_NOTE] = newNote;
+      pushRecord(row, function (good) {
+        if (!good) { fail++; step(k + 1); return; }
+        db.updateRecord({ databaseId: DB_GRADE, recordId: rc._id, properties: { '备注': { text: newNote } } })
+          .catch(function (err) { console.error('[database] 标记失败', err); })
+          .then(function () { ok++; step(k + 1); });
+      });
+      if (btn) btn.textContent = '计入中 ' + (k + 1) + '/' + fresh.length;
+    }
+    step(0);
+  }
+
+  function delRec(id) {
+    if (!db) { toast('本机存储异常'); return; }
+    if (!window.confirm('删除这条成绩记录？')) return;
+    db.deleteRecord({ databaseId: DB_GRADE, recordId: id })
+      .then(function () { toast('已删除'); loadRecs(); })
+      .catch(function (err) {
+        console.error('[database] 删除失败', err);
+        toast('删除失败，请稍后重试');
+      });
+  }
+
+  /* ---------- 业务动作 · 随机点名 ---------- */
+  function fillItemList() {
+    var dl = byId('itemList');
+    if (!dl) return;
+    var items = state.gradeSubject === '体育' ? SPORT_ITEMS : BIO_ITEMS;
+    var html = '';
+    items.forEach(function (it) {
+      html += '<option value="' + escapeHtml(it.n) + '"></option>';
+    });
+    dl.innerHTML = html;
+  }
+
+  function doRoll() {
+    if (state.rolling) return;
+    var pool = rollPool();
+    if (!pool.length) {
+      var noRepeat = byId('rollNoRepeat').checked;
+      if (noRepeat && state.rollUsed.length) {
+        state.rollUsed = [];
+        pool = rollPool();
+        toast('这一轮已抽完，重新开始');
+      }
+    }
+    if (!pool.length) { toast('没有可抽取的学生'); return; }
+    state.rolling = true;
+    var stage = byId('rollStage');
+    var btn = byId('rollBtn');
+    btn.disabled = true;
+    var timer = setInterval(function () {
+      var r = pool[Math.floor(Math.random() * pool.length)];
+      stage.className = 'roll-stage';
+      stage.innerHTML = '<span>' + escapeHtml(studentName(r)) + '</span><small>抽取中…</small>';
+    }, 55);
+    setTimeout(function () {
+      clearInterval(timer);
+      var win = pool[Math.floor(Math.random() * pool.length)];
+      state.rolling = false;
+      btn.disabled = false;
+      state.rollLast = win;
+      if (state.rollUsed.indexOf(win._id) === -1) state.rollUsed.push(win._id);
+      stage.className = 'roll-stage done';
+      stage.innerHTML = '<span>' + escapeHtml(studentName(win)) + '</span><small>' +
+        escapeHtml(win[F_GENDER] || '') + ' · ' + scoreOf(win) + ' 分</small>';
+      renderRoll();
+    }, 1250);
+  }
+
+  function fillGenderOptions() {
+    var sel = byId('fGender');
+    if (!sel) return;
+    var opts = state.options['性别'] || [];
+    var html = '<option value="">请选择</option>';
+    opts.forEach(function (o) { html += '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(o.text) + '</option>'; });
+    sel.innerHTML = html;
+  }
+
+  function genderValueOf(row) {
+    var g = row[F_GENDER] || '';
+    var opts = state.options['性别'] || [];
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i].text === g) return opts[i].id;
+    }
+    return g;
+  }
+
+  function openEdit(recordId) {
+    state.editId = recordId || '';
+    var modal = byId('editModal');
+    var row = null;
+    for (var i = 0; i < state.rows.length; i++) {
+      if (state.rows[i]._id === state.editId) { row = state.rows[i]; break; }
+    }
+    txt(byId('editTitle'), row ? ('编辑 · ' + studentName(row)) : '新增学生');
+    byId('fName').value = row ? (row[F_NAME] || '') : '';
+    byId('fGender').value = row ? genderValueOf(row) : '';
+    byId('fGrade').value = row ? gradeOf(row) : state.grade;
+    byId('fScore').value = row ? (num(row[F_SCORE]) === null ? '' : num(row[F_SCORE])) : '';
+    byId('fT1111').value = row && num(row[F_T1111]) !== null ? num(row[F_T1111]) : '';
+    byId('fT1112').value = row && num(row[F_T1112]) !== null ? num(row[F_T1112]) : '';
+    byId('fT1113').value = row && num(row[F_T1113]) !== null ? num(row[F_T1113]) : '';
+    byId('fT1114').value = row && num(row[F_T1114]) !== null ? num(row[F_T1114]) : '';
+    byId('fRun').value = row && num(row[F_RUN]) !== null ? num(row[F_RUN]) : '';
+    byId('fNote').value = row ? (row[F_NOTE] || '') : '';
+    if (!row) restoreDraft();
+    modal.className = 'modal on';
+    setTimeout(function () { byId('fName').focus(); }, 120);
+  }
+
+  function closeEdit() {
+    byId('editModal').className = 'modal';
+    state.editId = '';
+  }
+
+  function submitEdit(e) {
+    e.preventDefault();
+    if (!db) { toast('当前本机存储异常，无法保存'); return; }
+    var btn = byId('saveEdit');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+
+    var props = {};
+    props[F_NAME] = { text: byId('fName').value.trim() };
+    var gv = byId('fGender').value;
+    if (gv) props[F_GENDER] = { select: gv };
+    props[F_GRADE] = { select: byId('fGrade').value || state.grade };
+    var sv = byId('fScore').value;
+    if (sv !== '') props[F_SCORE] = { number: wholePoints(sv) };
+    var pairs = [
+      [F_T1111, 'fT1111'], [F_T1112, 'fT1112'], [F_T1113, 'fT1113'],
+      [F_T1114, 'fT1114'], [F_RUN, 'fRun']
+    ];
+    pairs.forEach(function (p) {
+      var el = byId(p[1]);
+      if (el && el.value !== '') props[p[0]] = { number: parseFloat(el.value) };
+    });
+    var note = byId('fNote').value.trim();
+    if (note) props[F_NOTE] = { text: note };
+
+    var req;
+    if (state.editId) {
+      req = db.updateRecord({ databaseId: DATABASE_ID, recordId: state.editId, properties: props });
+    } else {
+      req = db.addRecord({ databaseId: DATABASE_ID, properties: props });
+    }
+    req.then(function () {
+      toast('已保存');
+      clearDraft();
+      closeEdit();
+      loadAll();
+    }).catch(function (err) {
+      console.error('[database] 保存失败', err);
+      toast('保存失败，请稍后重试');
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '保存';
+    });
+  }
+
+  function download(name, content, type) {
+    try {
+      var blob = new Blob([content], { type: type || 'text/plain;charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        URL.revokeObjectURL(a.href);
+        document.body.removeChild(a);
+      }, 400);
+      toast('已导出 ' + name);
+    } catch (err) {
+      toast('导出失败，可换浏览器重试');
+    }
+  }
+
+  function exportCsv() {
+    var head = ['年级', '姓名', '性别', '11月11日总分', '11月12日积分', '11月13日积分', '11月14日积分', '当前积分', '200米跑成绩(秒)'];
+    var lines = [head.join(',')];
+    gradeRows().forEach(function (r) {
+      var cells = [
+        gradeOf(r), studentName(r), r[F_GENDER] || '',
