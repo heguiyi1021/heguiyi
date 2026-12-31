@@ -6413,3 +6413,3527 @@ if (isNaN(v)) continue;
 var r = rowById(el.getAttribute('data-sid'));
 if (!r) continue;
 jobs.push({ id: el.getAttribute('data-re
+c') || '', name: studentName(r), val: v });
+}
+if (!jobs.length) { toast('还没有填写任何成绩'); return; }
+var btn = byId('batchSave');
+btn.disabled = true;
+var ok = 0, fail = 0;
+function step(k) {
+if (k >= jobs.length) {
+btn.disabled = false;
+btn.textContent = '保存全部';
+if (fail) toast('已保存 ' + ok + ' 条，失败 ' + fail + ' 条');
+else toast('已保存 ' + ok + ' 条 ' + item + ' 成绩');
+state.recItem = item;
+loadRecs();
+return;
+}
+var j = jobs[k];
+btn.textContent = '保存中 ' + (k + 1) + '/' + jobs.length;
+var props = gradePayload(j.name, state.gradeSubject, item, j.val, unit, date, '');
+var req = j.id
+? db.updateRecord({ databaseId: DB_GRADE, recordId: j.id, properties: props })
+: db.addRecord({ databaseId: DB_GRADE, properties: props });
+req.then(function () { ok++; })
+.catch(function (err) { fail++; console.error('[database] 成绩保存失败', err); })
+.then(function () { step(k + 1); });
+}
+step(0);
+}
+
+/* ---------- 业务动作 · 成绩计入总积分 ---------- */
+var COUNTED_TAG = '已计入积分';
+
+function countRatioInfo() {
+var sel = byId('gCountRatio');
+if (!sel) return { factor: 1 / 3, label: '1/3' };
+var op = sel.options[sel.selectedIndex];
+return { factor: parseFloat(sel.value) || 1 / 3, label: op ? (op.getAttribute('data-short') || '') : '1/3' };
+}
+
+function countButtonText() {
+var r = countRatioInfo();
+return '按 ' + r.label + ' 计入总积分';
+}
+
+function countGradesIntoPoints() {
+if (!db) { toast('本机存储异常'); return; }
+var subject = state.gradeSubject;
+var item = byId('gItem').value.trim();
+var date = byId('gDate').value || todayStr();
+if (!item) { toast('先填项目名称'); return; }
+
+var names = gradeNames();
+var list = [];
+state.recs.forEach(function (rc) {
+if ((rc[G_SUB] || '') !== subject) return;
+if (names[String(rc[G_STU] || '').trim()] !== 1) return;
+if ((rc[G_ITEM] || '') !== item) return;
+if (fmtDay(rc[G_DATE]) !== date) return;
+if (num(rc[G_VAL]) === null) return;
+list.push(rc);
+});
+if (!list.length) { toast('没找到 ' + subject + '·' + item + '（' + date + '）的成绩'); return; }
+
+var fresh = list.filter(function (rc) { return String(rc[G_NOTE] || '').indexOf(COUNTED_TAG) === -1; });
+if (!fresh.length) { toast('这次成绩已经计入过了（' + list.length + ' 人）'); return; }
+
+var total = 0;
+fresh.forEach(function (rc) { total += num(rc[G_VAL]); });
+var ratio = countRatioInfo();
+var pointsOf = function (v) { return Math.round(num(v) * ratio.factor); };
+var totalAdd = 0;
+fresh.forEach(function (r) { totalAdd += pointsOf(r[G_VAL]); });
+var ask = '把 ' + subject + '·' + item + '（' + date + '）\n共 ' + fresh.length + ' 人的成绩按 ' + ratio.label +
+' 计入总积分？\n原始合计 ' + Math.round(total) + ' 分 → 实际计入 ' +
+totalAdd + ' 分（每人四舍五入取整，不保留小数）';
+if (!window.confirm(ask)) return;
+
+var label = (subject === '体育' ? '' : subject) + item;
+var btn = byId('gCount');
+if (btn) { btn.disabled = true; btn.textContent = '计入中 0/' + fresh.length; }
+
+var ok = 0, fail = 0;
+function step(k) {
+if (k >= fresh.length) {
+if (btn) { btn.disabled = false; btn.textContent = countButtonText(); }
+refreshAll();
+toast(fail ? ('已计入 ' + ok + ' 人，失败 ' + fail + ' 人')
+: ('已把 ' + ok + ' 人的 ' + label + ' 按 ' + ratio.label + ' 计入总积分'));
+loadRecs();
+loadAll(true);
+return;
+}
+var rc = fresh[k];
+var val = num(rc[G_VAL]);
+var row = null;
+gradeRows().forEach(function (r) { if (studentName(r) === (rc[G_STU] || '')) row = r; });
+if (!row) { fail++; step(k + 1); return; }
+var points = pointsOf(val);
+var flow = parseFlow(row);
+flow.push({ t: flowStamp(flow), v: points, r: label + '·计入' + ratio.label, d: date });
+row[F_SCORE] = scoreOf(row) + points;
+row[F_FLOW] = JSON.stringify(flow);
+var note = String(rc[G_NOTE] || '').trim();
+var newNote = (note ? note + ' ' : '') + COUNTED_TAG + '(' + ratio.label + ')';
+rc[G_NOTE] = newNote;
+pushRecord(row, function (good) {
+if (!good) { fail++; step(k + 1); return; }
+db.updateRecord({ databaseId: DB_GRADE, recordId: rc._id, properties: { '备注': { text: newNote } } })
+.catch(function (err) { console.error('[database] 标记失败', err); })
+.then(function () { ok++; step(k + 1); });
+});
+if (btn) btn.textContent = '计入中 ' + (k + 1) + '/' + fresh.length;
+}
+step(0);
+}
+
+function delRec(id) {
+if (!db) { toast('本机存储异常'); return; }
+if (!window.confirm('删除这条成绩记录？')) return;
+db.deleteRecord({ databaseId: DB_GRADE, recordId: id })
+.then(function () { toast('已删除'); loadRecs(); })
+.catch(function (err) {
+console.error('[database] 删除失败', err);
+toast('删除失败，请稍后重试');
+});
+}
+
+/* ---------- 业务动作 · 随机点名 ---------- */
+function fillItemList() {
+var dl = byId('itemList');
+if (!dl) return;
+var items = state.gradeSubject === '体育' ? SPORT_ITEMS : BIO_ITEMS;
+var html = '';
+items.forEach(function (it) {
+html += '<option value="' + escapeHtml(it.n) + '"></option>';
+});
+dl.innerHTML = html;
+}
+
+function doRoll() {
+if (state.rolling) return;
+var pool = rollPool();
+if (!pool.length) {
+var noRepeat = byId('rollNoRepeat').checked;
+if (noRepeat && state.rollUsed.length) {
+state.rollUsed = [];
+pool = rollPool();
+toast('这一轮已抽完，重新开始');
+}
+}
+if (!pool.length) { toast('没有可抽取的学生'); return; }
+state.rolling = true;
+var stage = byId('rollStage');
+var btn = byId('rollBtn');
+btn.disabled = true;
+var timer = setInterval(function () {
+var r = pool[Math.floor(Math.random() * pool.length)];
+stage.className = 'roll-stage';
+stage.innerHTML = '<span>' + escapeHtml(studentName(r)) + '</span><small>抽取中…</small>';
+}, 55);
+setTimeout(function () {
+clearInterval(timer);
+var win = pool[Math.floor(Math.random() * pool.length)];
+state.rolling = false;
+btn.disabled = false;
+state.rollLast = win;
+if (state.rollUsed.indexOf(win._id) === -1) state.rollUsed.push(win._id);
+stage.className = 'roll-stage done';
+stage.innerHTML = '<span>' + escapeHtml(studentName(win)) + '</span><small>' +
+escapeHtml(win[F_GENDER] || '') + ' · ' + scoreOf(win) + ' 分</small>';
+renderRoll();
+}, 1250);
+}
+
+function fillGenderOptions() {
+var sel = byId('fGender');
+if (!sel) return;
+var opts = state.options['性别'] || [];
+var html = '<option value="">请选择</option>';
+opts.forEach(function (o) { html += '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(o.text) + '</option>'; });
+sel.innerHTML = html;
+}
+
+function genderValueOf(row) {
+var g = row[F_GENDER] || '';
+var opts = state.options['性别'] || [];
+for (var i = 0; i < opts.length; i++) {
+if (opts[i].text === g) return opts[i].id;
+}
+return g;
+}
+
+function openEdit(recordId) {
+state.editId = recordId || '';
+var modal = byId('editModal');
+var row = null;
+for (var i = 0; i < state.rows.length; i++) {
+if (state.rows[i]._id === state.editId) { row = state.rows[i]; break; }
+}
+txt(byId('editTitle'), row ? ('编辑 · ' + studentName(row)) : '新增学生');
+byId('fName').value = row ? (row[F_NAME] || '') : '';
+byId('fGender').value = row ? genderValueOf(row) : '';
+byId('fGrade').value = row ? gradeOf(row) : state.grade;
+byId('fScore').value = row ? (num(row[F_SCORE]) === null ? '' : num(row[F_SCORE])) : '';
+byId('fT1111').value = row && num(row[F_T1111]) !== null ? num(row[F_T1111]) : '';
+byId('fT1112').value = row && num(row[F_T1112]) !== null ? num(row[F_T1112]) : '';
+byId('fT1113').value = row && num(row[F_T1113]) !== null ? num(row[F_T1113]) : '';
+byId('fT1114').value = row && num(row[F_T1114]) !== null ? num(row[F_T1114]) : '';
+byId('fRun').value = row && num(row[F_RUN]) !== null ? num(row[F_RUN]) : '';
+byId('fNote').value = row ? (row[F_NOTE] || '') : '';
+if (!row) restoreDraft();
+modal.className = 'modal on';
+setTimeout(function () { byId('fName').focus(); }, 120);
+}
+
+function closeEdit() {
+byId('editModal').className = 'modal';
+state.editId = '';
+}
+
+function submitEdit(e) {
+e.preventDefault();
+if (!db) { toast('当前本机存储异常，无法保存'); return; }
+var btn = byId('saveEdit');
+btn.disabled = true;
+btn.textContent = '保存中…';
+
+var props = {};
+props[F_NAME] = { text: byId('fName').value.trim() };
+var gv = byId('fGender').value;
+if (gv) props[F_GENDER] = { select: gv };
+props[F_GRADE] = { select: byId('fGrade').value || state.grade };
+var sv = byId('fScore').value;
+if (sv !== '') props[F_SCORE] = { number: wholePoints(sv) };
+var pairs = [
+[F_T1111, 'fT1111'], [F_T1112, 'fT1112'], [F_T1113, 'fT1113'],
+[F_T1114, 'fT1114'], [F_RUN, 'fRun']
+];
+pairs.forEach(function (p) {
+var el = byId(p[1]);
+if (el && el.value !== '') props[p[0]] = { number: parseFloat(el.value) };
+});
+var note = byId('fNote').value.trim();
+if (note) props[F_NOTE] = { text: note };
+
+var req;
+if (state.editId) {
+req = db.updateRecord({ databaseId: DATABASE_ID, recordId: state.editId, properties: props });
+} else {
+req = db.addRecord({ databaseId: DATABASE_ID, properties: props });
+}
+req.then(function () {
+toast('已保存');
+clearDraft();
+closeEdit();
+loadAll();
+}).catch(function (err) {
+console.error('[database] 保存失败', err);
+toast('保存失败，请稍后重试');
+}).then(function () {
+btn.disabled = false;
+btn.textContent = '保存';
+});
+}
+
+function download(name, content, type) {
+try {
+var blob = new Blob([content], { type: type || 'text/plain;charset=utf-8' });
+var a = document.createElement('a');
+a.href = URL.createObjectURL(blob);
+a.download = name;
+document.body.appendChild(a);
+a.click();
+setTimeout(function () {
+URL.revokeObjectURL(a.href);
+document.body.removeChild(a);
+}, 400);
+toast('已导出 ' + name);
+} catch (err) {
+toast('导出失败，可换浏览器重试');
+}
+}
+
+function exportCsv() {
+var head = ['年级', '姓名', '性别', '11月11日总分', '11月12日积分', '11月13日积分', '11月14日积分', '当前积分', '200米跑成绩(秒)'];
+var lines = [head.join(',')];
+gradeRows().forEach(function (r) {
+var cells = [
+gradeOf(r), studentName(r), r[F_GENDER] || '',
+num(r[F_T1111]) === null ? '' : num(r[F_T1111]),
+num(r[F_T1112]) === null ? '' : num(r[F_T1112]),
+num(r[F_T1113]) === null ? '' : num(r[F_T1113]),
+num(r[F_T1114]) === null ? '' : num(r[F_T1114]),
+scoreOf(r),
+num(r[F_RUN]) === null ? '' : num(r[F_RUN])
+];
+lines.push(cells.join(','));
+});
+download(state.grade + '成绩表_' + todayStr() + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+}
+
+function exportJson() {
+var tables = (db && typeof db.dump === 'function') ? db.dump() : {};
+download('工作台完整备份_' + todayStr() + '.json',
+JSON.stringify({ app: 'wb_p7_localdb', version: 1, exported: new Date().toISOString(), tables: tables }, null, 2),
+'application/json');
+}
+
+function csvCell(v) {
+var s = v === null || v === undefined ? '' : String(v);
+return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function flowTime(t) {
+if (!t) return '';
+var d = new Date(t);
+function p(n) { return n < 10 ? '0' + n : '' + n; }
+return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+// 两个年级全部流水，按时间倒序导出，撤销以冲正行保留，原记录不删除
+function exportFlowCsv() {
+var rows = [];
+state.rows.forEach(function (r) {
+parseFlow(r).forEach(function (e, i) {
+rows.push({ g: gradeOf(r), n: studentName(r), i: i + 1, t: e.t || 0, e: e });
+});
+});
+if (!rows.length) { toast('还没有可导出的流水'); return; }
+rows.sort(function (a, b) { return b.t - a.t; });
+var lines = [['年级', '姓名', '本人第几条', '日期时间', '分值', '原因', '类型', '对应原记录'].join(',')];
+rows.forEach(function (o) {
+var e = o.e;
+var kind = e.x ? '撤销冲正' : '加减分';
+lines.push([
+csvCell(o.g), csvCell(o.n), csvCell(o.i),
+csvCell(flowTime(o.t) || e.d || ''),
+csvCell(wholePoints(e.v) || 0), csvCell(e.r || '课堂表现'),
+kind, e.x ? csvCell('时间戳 ' + e.x) : ''
+].join(','));
+});
+download('全部加减分流水_' + todayStr() + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+toast('已导出 ' + rows.length + ' 条流水');
+}
+
+/* ---------- 表单草稿缓存（未提交内容不掉） ---------- */
+var DRAFT_KEY = 'wb_p7_form_draft';
+var draftTimer = null;
+
+function formFields() {
+return ['fName', 'fGender', 'fGrade', 'fScore', 'fT1111', 'fT1112', 'fT1113', 'fT1114', 'fRun', 'fNote'];
+}
+
+function saveDraft() {
+try {
+var o = {};
+formFields().forEach(function (k) {
+var el = byId(k);
+if (el) o[k] = el.value;
+});
+localStorage.setItem(DRAFT_KEY, JSON.stringify(o));
+} catch (e) {}
+}
+
+function clearDraft() {
+try { localStorage.removeItem(DRAFT_KEY); } catch (e) {}
+}
+
+function restoreDraft() {
+try {
+var raw = localStorage.getItem(DRAFT_KEY);
+if (!raw) return;
+var o = JSON.parse(raw) || {};
+formFields().forEach(function (k) {
+if (o[k] !== undefined && o[k] !== '' && byId(k)) byId(k).value = o[k];
+});
+} catch (e) {}
+}
+
+function loadDocs() {
+try {
+var raw = localStorage.getItem('wb_p7_docs');
+state.docs = raw ? JSON.parse(raw) : [];
+if (Object.prototype.toString.call(state.docs) !== '[object Array]') state.docs = [];
+} catch (e) { state.docs = []; }
+}
+
+function saveDocs() {
+try { localStorage.setItem('wb_p7_docs', JSON.stringify(state.docs)); } catch (e) {}
+}
+
+function addDoc() {
+var n = byId('docName').value.trim();
+var u = byId('docUrl').value.trim();
+if (!n || !u) { toast('名称和链接都要填'); return; }
+if (u.indexOf('http') !== 0) { toast('链接需以 http 开头'); return; }
+state.docs.push({ t: n, d: '自定义入口', u: u });
+saveDocs();
+byId('docName').value = '';
+byId('docUrl').value = '';
+renderDocs();
+toast('已添加');
+}
+
+function updateNavCur(name) {
+var el = byId('navCur');
+if (!el) return;
+var map = {
+score: '加减分', roll: '随机点名', grade: '成绩', test: '体考测试', rank: '积分榜',
+board: '班级大屏', prepare: '备课', questions: '题目管理', exam: '自动改卷', ai: 'AI助手', kb: '知识库', docs: '文档中心'
+};
+txt(el, map[name] || '功能菜单');
+}
+
+var GD_SUB_TITLES = {
+exam: '考试与试卷', sheets: '答卷上传与名单', review: '复核与录入',
+stats: '成绩统计与对错', wrong: '错题本', points: '计入总积分'
+};
+function gdOpenSub(key) {
+var v = byId('view-exam'); if (!v) return;
+if (!GD_SUB_TITLES[key]) { v.classList.add('gd-home'); return; }
+v.classList.remove('gd-home');
+var subs = v.querySelectorAll('.gd-subpanel');
+for (var i = 0; i < subs.length; i++) {
+subs[i].classList.toggle('gd-on', subs[i].getAttribute('data-gd-sub') === key);
+}
+var tt = byId('gdSubTitle'); if (tt) tt.textContent = GD_SUB_TITLES[key];
+var ex = byId('gdSubExam'); if (ex && typeof gdExam === 'function') {
+var cur = gdExam(); ex.textContent = cur ? cur.name : '';
+}
+window.scrollTo(0, 0);
+}
+function gdSubHome() {
+var v = byId('view-exam'); if (v) v.classList.add('gd-home');
+window.scrollTo(0, 0);
+}
+
+function switchView(name) {
+document.body.classList.remove('nav-open');
+if (name === 'exam') gdSubHome();
+updateNavCur(name);
+var tabs = document.querySelectorAll('.tab');
+for (var i = 0; i < tabs.length; i++) {
+tabs[i].className = 'tab' + (tabs[i].getAttribute('data-view') === name ? ' active' : '');
+}
+var views = document.querySelectorAll('.view');
+for (var j = 0; j < views.length; j++) {
+views[j].className = 'view' + (views[j].id === 'view-' + name ? ' active' : '');
+}
+window.scrollTo(0, 0);
+}
+
+/* ---------- 一体机 / 手机便捷开关 ---------- */
+function toggleFull() {
+var el = document.documentElement;
+var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+try {
+if (!fsEl) {
+var req = el.requestFullscreen || el.webkitRequestFullscreen;
+if (!req) { toast('浏览器按 F11 可以全屏'); return; }
+var p = req.call(el);
+if (p && p.then) {
+p.then(function () {
+toast('已全屏，按 Esc 退出');
+}).catch(function () {
+toast('这个窗口不允许全屏，按 F11 即可');
+});
+}
+} else {
+var exit = document.exitFullscreen || document.webkitExitFullscreen;
+if (exit) exit.call(document);
+}
+} catch (e) {
+toast('这个窗口不允许全屏，按 F11 即可');
+}
+}
+
+/* ---------- 一体机内容放大（100% → 125% → 150%，手机端不缩放） ---------- */
+var ZOOM_STEPS = [1, 1.25, 1.5], ZOOM_KEY = 'wb_p7_zoom';
+function applyZoom(showToast) {
+var z = 1;
+try { z = parseFloat(localStorage.getItem(ZOOM_KEY)) || 1; } catch (e) {}
+if (ZOOM_STEPS.indexOf(z) < 0) z = 1;
+// screen.width 不受 CSS zoom 影响，避免缩放后 resize 反复重置
+if (screen.width && screen.width < 768) z = 1;
+document.documentElement.style.zoom = String(z);
+var b = byId('btnZoom');
+if (b) {
+b.title = '放大内容（当前 ' + Math.round(z * 100) + '%）';
+b.className = 'icon-btn' + (z > 1 ? ' on' : '');
+}
+if (showToast) toast(z === 1 ? '已恢复 100%' : '已放大到 ' + Math.round(z * 100) + '%');
+}
+function toggleZoom() {
+var z = 1;
+try { z = parseFloat(localStorage.getItem(ZOOM_KEY)) || 1; } catch (e) {}
+var i = ZOOM_STEPS.indexOf(z);
+z = ZOOM_STEPS[(i + 1) % ZOOM_STEPS.length];
+try { localStorage.setItem(ZOOM_KEY, String(z)); } catch (e) {}
+applyZoom(true);
+}
+
+function applyRoom(on) {
+state.room = !!on;
+document.body.classList.toggle('room', state.room);
+var b = byId('btnRoom');
+if (b) b.className = 'icon-btn' + (state.room ? ' on' : '');
+try { localStorage.setItem('wb_p7_room', state.room ? '1' : ''); } catch (e) {}
+}
+
+// 手机加分后，一体机/另一台设备 30 秒内自动跟上（页面在前台才拉）
+function startAutoSync() {
+setInterval(function () {
+if (document.hidden || !db || state.saving) return;
+flushRetry();
+setTimeout(function () { if (!state.saving) loadAll(true); }, 1500);
+}, 30000);
+document.addEventListener('visibilitychange', function () {
+if (document.hidden || !db) return;
+flushRetry();
+setTimeout(function () { if (!state.saving) loadAll(true); }, 1200);
+});
+}
+
+/* ---------- 事件绑定 ---------- */
+function bindEvents() {
+var tabs = document.querySelectorAll('.tab');
+for (var i = 0; i < tabs.length; i++) {
+tabs[i].addEventListener('click', function () { switchView(this.getAttribute('data-view')); });
+}
+
+byId('gradeBar').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.gbtn') : null;
+if (!b) return;
+switchGrade(b.getAttribute('data-grade'));
+});
+
+if (byId('ptModal')) {
+byId('ptClose').addEventListener('click', closePointDialog);
+byId('ptCancel').addEventListener('click', closePointDialog);
+byId('ptOk').addEventListener('click', confirmPointDialog);
+byId('ptSign').addEventListener('click', function () { PT.sign = -PT.sign; ptRenderSign(); });
+byId('ptValue').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); confirmPointDialog(); } });
+byId('ptModal').addEventListener('click', function (e) { if (e.target === this) closePointDialog(); });
+}
+
+byId('pointChips').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.chip') : null;
+if (!b) return;
+var v = parseInt(b.getAttribute('data-v'), 10);
+state.point = (state.point === v) ? 0 : v;
+var chips = document.querySelectorAll('#pointChips .chip');
+for (var k = 0; k < chips.length; k++) {
+var on = parseInt(chips[k].getAttribute('data-v'), 10) === state.point;
+chips[k].className = 'chip ' + (parseInt(chips[k].getAttribute('data-v'), 10) > 0 ? 'up' : 'down') + (on ? ' on' : '');
+}
+txt(byId('modeHint'), state.point === 0 ? '未选分值' : (state.point > 0 ? '加分模式 +' : '扣分模式 ') + state.point);
+renderReasonChips();
+});
+
+byId('reasonChips').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.rchip') : null;
+if (!b) return;
+var r = b.getAttribute('data-r');
+state.reason = (state.reason === r) ? '' : r;
+saveReason();
+renderReasonChips();
+});
+
+byId('stuSelect').addEventListener('change', function () {
+state.pickId = this.value;
+});
+
+byId('applyPoint').addEventListener('click', function () {
+var row = state.pickId ? rowById(state.pickId) : null;
+if (!row) { toast('先在下拉里选择学生'); return; }
+if (!state.point) { toast('先选择一个分值'); return; }
+applyPoint(row, state.point, reasonFor(state.point));
+});
+
+byId('studentGrid').addEventListener('click', function (e) {
+var addBtn = e.target.closest ? e.target.closest('[data-add]') : null;
+if (addBtn) { openEdit(''); return; }
+var card = e.target.closest ? e.target.closest('.stu-card') : null;
+if (!card) return;
+var id = card.getAttribute('data-id');
+var row = null;
+for (var i = 0; i < state.rows.length; i++) if (state.rows[i]._id === id) { row = state.rows[i]; break; }
+if (!row) return;
+var opBtn = e.target.closest('[data-op]');
+if (opBtn) {
+openPointDialog(row, parseInt(opBtn.getAttribute('data-op'), 10) < 0 ? -1 : 1);
+return;
+}
+if (state.point !== 0) {
+applyPoint(row, state.point, reasonFor(state.point));
+} else {
+openEdit(id);
+}
+});
+
+var todoBox = byId('todoList');
+if (todoBox) todoBox.addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.todo-btn') : null;
+if (!b) return;
+var act = b.getAttribute('data-act');
+var id = b.getAttribute('data-id');
+if (act === 'fix-run') { openEdit(id); return; }
+if (act === 'quick1') {
+for (var i = 0; i < state.rows.length; i++) {
+if (state.rows[i]._id === id) { applyPoint(state.rows[i], 1, '课堂鼓励'); return; }
+}
+}
+});
+
+byId('flowList').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-undo]') : null;
+if (!b) return;
+undoEntry(b.getAttribute('data-undo'), parseInt(b.getAttribute('data-t'), 10));
+});
+
+byId('flowMore').addEventListener('click', function () {
+state.flowAll = !state.flowAll;
+renderFlow();
+});
+
+byId('exportFlow').addEventListener('click', exportFlowCsv);
+
+byId('runBody').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-edit]') : null;
+if (!b) return;
+openEdit(b.getAttribute('data-edit'));
+});
+
+/* ---- 体考项目测试 ---- */
+byId('projPicks').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.proj-pick') : null;
+if (b) setTestProject(b.getAttribute('data-p'));
+});
+byId('swStart').addEventListener('click', swStartPause);
+byId('swLap').addEventListener('click', swLap);
+byId('swReset').addEventListener('click', function () { swReset(false); });
+byId('lapList').addEventListener('change', function (e) {
+var s = e.target.closest ? e.target.closest('[data-lap-sel]') : null;
+if (!s) return;
+var i = parseInt(s.getAttribute('data-lap-sel'), 10);
+if (!state.swLaps[i]) return;
+state.swLaps[i].sid = s.value;
+s.className = s.value ? '' : 'pending';
+});
+byId('lapList').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-lap-del]') : null;
+if (!b) return;
+var i = parseInt(b.getAttribute('data-lap-del'), 10);
+state.swLaps.splice(i, 1);
+renderLaps();
+});
+byId('lapClear').addEventListener('click', function () {
+state.swLaps = [];
+renderLaps();
+toast('已清空本次记录');
+});
+byId('lapSave').addEventListener('click', saveLapGrades);
+byId('simpleSave').addEventListener('click', saveSimpleGrades);
+byId('simpleRows').addEventListener('input', function (e) {
+var v = e.target.closest ? e.target.closest('[data-simple-val]') : null;
+if (!v) return;
+var i = parseInt(v.getAttribute('data-simple-val'), 10);
+if (state.simpleRows[i]) state.simpleRows[i].val = v.value;
+});
+
+/* ---- 班级大屏 ---- */
+byId('boardType').addEventListener('change', function () {
+state.boardType = this.value; renderBoard();
+});
+byId('boardSubject').addEventListener('change', function () {
+state.boardSubject = this.value; state.boardItem = ''; boardFillItems(); renderBoard();
+});
+byId('boardItem').addEventListener('change', function () {
+state.boardItem = this.value; renderBoard();
+});
+byId('boardStyle').addEventListener('change', function () {
+state.boardStyle = this.value; renderBoard();
+});
+byId('boardKbSel').addEventListener('change', function () {
+state.boardKbId = this.value; renderBoard();
+});
+var cmpBar = byId('boardCmpBar');
+if (cmpBar) cmpBar.addEventListener('click', function (e) {
+var m = e.target && e.target.closest ? e.target.closest('.bc-mode') : null;
+if (!m) return;
+var mode = m.getAttribute('data-cmp');
+if (mode === 'custom') {
+var his0 = historyOf(state.boardSubject);
+if (his0 && his0.rounds.length >= 2) {
+state.boardCmpKeys = boardCmpSel(his0).map(function (i) {
+return his0.rounds[i].item + '|' + his0.rounds[i].date;
+});
+}
+}
+state.boardCmpMode = mode;
+renderBoard();
+});
+var cmpBox = byId('boardCmpRounds');
+if (cmpBox) cmpBox.addEventListener('change', function (e) {
+var inp = e.target;
+if (!inp || !inp.getAttribute || inp.getAttribute('type') !== 'checkbox') return;
+var key = inp.getAttribute('data-key'), keys = (state.boardCmpKeys || []).slice();
+if (inp.checked) {
+if (keys.indexOf(key) < 0) {
+if (keys.length >= 3) { toast('最多选 3 次对比'); inp.checked = false; return; }
+keys.push(key);
+}
+} else {
+keys = keys.filter(function (k) { return k !== key; });
+}
+state.boardCmpMode = 'custom';
+state.boardCmpKeys = keys;
+renderBoard();
+});
+byId('boardPrev').addEventListener('click', function () { boardGo(state.boardIdx - 1); });
+byId('boardNext').addEventListener('click', function () { boardGo(state.boardIdx + 1); });
+byId('boardPlay').addEventListener('click', boardFullscreen);
+byId('boardRotate').addEventListener('click', boardToggleRotate);
+byId('boardExport').addEventListener('click', boardExportPng);
+byId('boardDots').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-bd]') : null;
+if (b) boardGo(parseInt(b.getAttribute('data-bd'), 10));
+});
+document.addEventListener('fullscreenchange', function () {
+if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+document.body.classList.remove('boardplay');
+if (state.boardTick) boardToggleRotate();
+}
+});
+document.addEventListener('keydown', function (e) {
+if (!document.body.classList.contains('boardplay')) return;
+if (e.key === 'ArrowRight') { e.preventDefault(); boardGo(state.boardIdx + 1); }
+else if (e.key === 'ArrowLeft') { e.preventDefault(); boardGo(state.boardIdx - 1); }
+});
+
+gdBindEvents();
+
+/* ---- 知识库 ---- */
+byId('kbCats').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-cat]') : null;
+if (!b) return;
+state.kbCat = b.getAttribute('data-cat');
+renderKb();
+});
+byId('kbSearch').addEventListener('input', function () {
+state.kbSearch = this.value.trim();
+renderKb();
+});
+byId('kbGrid').addEventListener('click', function (e) {
+var card = e.target.closest ? e.target.closest('.kb-card') : null;
+if (!card) return;
+var id = card.getAttribute('data-id');
+var act = e.target.closest ? e.target.closest('[data-act]') : null;
+if (!act) return;
+var a = act.getAttribute('data-act');
+if (a === 'open') {
+var k = kbById(id);
+if (k && k.url) window.open(k.url, '_blank', 'noopener');
+} else if (a === 'view') {
+kbPreview(id);
+} else if (a === 'screen') {
+kbSendToScreen(id);
+} else if (a === 'edit') {
+openKbEdit(id);
+} else if (a === 'del') {
+if (act._arm) { deleteKb(id); return; }
+act._arm = true;
+act.textContent = '确认删';
+var t = byId('toast');
+if (t) { t.textContent = '再点一次确认删除'; t.className = 'on'; }
+setTimeout(function () {
+var el = document.querySelector('.kb-card[data-id="' + id + '"] [data-act="del"]');
+if (el) { el._arm = false; el.textContent = '删除'; }
+}, 3000);
+}
+});
+byId('kbAdd').addEventListener('click', function () { openKbEdit(''); });
+byId('kbModalClose').addEventListener('click', closeKbModal);
+byId('kbModal').addEventListener('click', function (e) { if (e.target === this) closeKbModal(); });
+byId('kbEditSave').addEventListener('click', saveKbEdit);
+byId('kbPick').addEventListener('click', function () { byId('kbFile').click(); });
+byId('kbFile').addEventListener('change', function () {
+kbHandleFile(this.files && this.files[0]);
+this.value = '';
+});
+byId('kbAttachPreview').addEventListener('click', function (e) {
+if (e.target && e.target.id === 'kbAttachClear') { state.kbAttach = null; renderKbAttach(); }
+});
+byId('kbViewClose').addEventListener('click', function () { byId('kbViewModal').classList.remove('on'); });
+byId('kbViewModal').addEventListener('click', function (e) { if (e.target === this) this.classList.remove('on'); });
+byId('kbEditDelete').addEventListener('click', function () {
+if (state.kbEditId) deleteKb(state.kbEditId);
+});
+byId('kbPushCloud').addEventListener('click', kbPushCloud);
+byId('kbExport').addEventListener('click', exportKb);
+byId('kbImportBtn').addEventListener('click', function () { byId('kbImportFile').click(); });
+byId('kbImportFile').addEventListener('change', function () {
+importKb(this.files && this.files[0]);
+this.value = '';
+});
+
+/* ---- 题目管理 ---- */
+function qbSetFilter() {
+state.qbSubject = byId('qbSubject').value;
+state.qbType = byId('qbType').value;
+state.qbLevel = byId('qbLevel').value;
+renderQb();
+}
+byId('qbSubject').addEventListener('change', qbSetFilter);
+byId('qbType').addEventListener('change', qbSetFilter);
+byId('qbLevel').addEventListener('change', qbSetFilter);
+byId('qbSearch').addEventListener('input', function () {
+state.qbSearch = this.value.trim();
+renderQb();
+});
+byId('qbList').addEventListener('click', function (e) {
+var item = e.target.closest ? e.target.closest('.qb-item') : null;
+if (!item) return;
+var id = item.getAttribute('data-id');
+var act = e.target.closest ? e.target.closest('[data-act]') : null;
+if (!act) return;
+var a = act.getAttribute('data-act');
+if (a === 'sel') {
+var i = state.qbSel.indexOf(id);
+if (i === -1) state.qbSel.push(id); else state.qbSel.splice(i, 1);
+renderQb();
+} else if (a === 'edit') {
+openQbEdit(id);
+} else if (a === 'del') {
+if (act._arm) { deleteQb(id); return; }
+act._arm = true;
+act.textContent = '确认删';
+var t = byId('toast');
+if (t) { t.textContent = '再点一次确认删除'; t.className = 'on'; }
+setTimeout(function () {
+var el = document.querySelector('.qb-item[data-id="' + id + '"] [data-act="del"]');
+if (el) { el._arm = false; el.textContent = '删除'; }
+}, 3000);
+}
+});
+byId('qbAdd').addEventListener('click', function () { openQbEdit(''); });
+byId('qbModalClose').addEventListener('click', closeQbModal);
+byId('qbModal').addEventListener('click', function (e) { if (e.target === this) closeQbModal(); });
+byId('qbEditSave').addEventListener('click', saveQbEdit);
+byId('qbEditDelete').addEventListener('click', function () {
+if (state.qbEditId) deleteQb(state.qbEditId);
+});
+byId('qbBuild').addEventListener('click', buildPaper);
+byId('qbCopyPaper').addEventListener('click', function () {
+if (!state.qbPaperText) { toast('请先生成试卷'); return; }
+aiCopyText(state.qbPaperText, '试卷已复制');
+});
+byId('qbExport').addEventListener('click', exportQb);
+byId('qbImportBtn').addEventListener('click', function () { byId('qbImportFile').click(); });
+byId('qbImportFile').addEventListener('change', function () {
+importQb(this.files && this.files[0]);
+this.value = '';
+});
+
+/* ---- 备课 · 教学进度表 ---- */
+byId('planTerm').addEventListener('change', function () {
+state.planTerm = this.value.trim() || '本学期';
+this.value = state.planTerm;
+savePlan();
+toast('学期名称已保存');
+});
+byId('planWeeks').addEventListener('change', function () {
+planResize(parseInt(this.value, 10) || 20);
+});
+byId('planTable').addEventListener('click', function (e) {
+var ok = e.target.closest ? e.target.closest('[data-ok]') : null;
+var cell = e.target.closest ? e.target.closest('.plan-cell') : null;
+if (!cell) return;
+var line = cell.getAttribute('data-line');
+var i = parseInt(cell.getAttribute('data-w'), 10);
+if (ok) {
+var arr = state.planCells[line] || [];
+if (arr[i]) {
+arr[i].d = !arr[i].d;
+savePlan();
+renderPlan();
+toast(arr[i].d ? '已标记完成' : '已取消完成');
+}
+return;
+}
+openPlanCell(line, i);
+});
+byId('planModalClose').addEventListener('click', closePlanModal);
+byId('planModal').addEventListener('click', function (e) { if (e.target === this) closePlanModal(); });
+byId('planCellSave').addEventListener('click', savePlanCell);
+byId('planCellClear').addEventListener('click', function () {
+byId('planCellText').value = '';
+byId('planCellHours').value = '';
+byId('planCellDone').value = '0';
+});
+byId('planExport').addEventListener('click', exportPlanCsv);
+byId('planReset').addEventListener('click', function () {
+state.planCells = planDefaultCells(state.planWeeks);
+savePlan();
+renderPlan();
+toast('已载入示例安排');
+});
+byId('planExpand').addEventListener('click', function () {
+var sw = document.querySelector('.plan-sw');
+if (!sw) return;
+var on = document.body.classList.toggle('plan-wide');
+this.textContent = on ? '收起编辑' : '展开编辑';
+toast(on ? '已放大表格' : '已恢复');
+});
+
+/* ---- AI 助手 ---- */
+byId('aiCats').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-cat]') : null;
+if (!b) return;
+state.aiCat = b.getAttribute('data-cat');
+renderAIFilters();
+renderAITemplates();
+});
+byId('aiTplList').addEventListener('click', function (e) {
+var card = e.target.closest ? e.target.closest('[data-tpl]') : null;
+if (!card) return;
+var id = card.getAttribute('data-tpl');
+var act = e.target.closest ? e.target.closest('[data-act]') : null;
+if (act && act.getAttribute('data-act') === 'copy') { aiQuickCopy(id); return; }
+selectAITemplate(id);
+});
+byId('aiVars').addEventListener('input', function (e) {
+var el = e.target;
+if (!el.getAttribute || !el.getAttribute('data-var')) return;
+state.aiVarVals[el.getAttribute('data-var')] = el.value;
+renderAIPreview();
+});
+byId('aiCopy').addEventListener('click', function () {
+var t = aiCurrent();
+if (!t) { toast('请先选一个模板'); return; }
+aiCopyText(aiBuildPrompt(t), '已复制「' + t.title + '」提示词');
+});
+byId('aiClear').addEventListener('click', aiClearVars);
+
+/* ---- 成绩录入 ---- */
+byId('gradeSeg').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('button[data-s]') : null;
+if (!b) return;
+state.gradeSubject = b.getAttribute('data-s');
+state.recItem = '';
+state.rankItem = '';
+state.rankDate = '';
+byId('gItem').value = '';
+byId('gUnit').value = '';
+state.batchOpen = false;
+var btns = this.querySelectorAll('button');
+for (var i = 0; i < btns.length; i++) btns[i].className = btns[i] === b ? 'on' : '';
+fillItemList();
+renderRecs();
+renderScoreRank();
+renderAnalysis();
+renderBatch();
+});
+
+byId('recFilter').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.fchip') : null;
+if (!b) return;
+state.recItem = b.getAttribute('data-item') || '';
+state.rankItem = state.recItem;
+state.rankDate = '';
+if (state.recItem) {
+// 选中哪个项目，就把录入表单同步成这个项目（含单位、最近一次日期），方便直接修改或计入积分
+byId('gItem').value = state.recItem;
+byId('gUnit').value = '';
+var items = state.gradeSubject === '体育' ? SPORT_ITEMS : BIO_ITEMS;
+for (var i = 0; i < items.length; i++) {
+if (items[i].n === state.recItem) { byId('gUnit').value = items[i].u; break; }
+}
+var latest = '', latestUnit = '';
+recsOf(state.gradeSubject).forEach(function (r) {
+if (recItemOf(r) !== state.recItem) return;
+var d = fmtDay(r[G_DATE]);
+if (d >= latest) { latest = d; if (r[G_UNIT]) latestUnit = r[G_UNIT]; }
+});
+if (latest) byId('gDate').value = latest;
+if (!byId('gUnit').value && latestUnit) byId('gUnit').value = latestUnit;
+}
+renderRecs();
+renderScoreRank();
+renderAnalysis();
+});
+
+byId('gItem').addEventListener('input', function () {
+var items = state.gradeSubject === '体育' ? SPORT_ITEMS : BIO_ITEMS;
+for (var i = 0; i < items.length; i++) {
+if (items[i].n === this.value.trim() && !byId('gUnit').value.trim()) {
+byId('gUnit').value = items[i].u;
+break;
+}
+}
+renderBatch();
+});
+
+byId('gSave').addEventListener('click', saveGrade);
+byId('gBatch').addEventListener('click', function () {
+if (!byId('gItem').value.trim()) { toast('先填项目名称，再批量录入'); return; }
+state.batchOpen = !state.batchOpen;
+renderBatch();
+if (state.batchOpen && byId('batchPanel').scrollIntoView) {
+setTimeout(function () { byId('batchPanel').scrollIntoView({ block: 'start', behavior: 'smooth' }); }, 60);
+}
+});
+byId('batchCancel').addEventListener('click', function () {
+state.batchOpen = false;
+renderBatch();
+});
+byId('gCountRatio').addEventListener('change', function () {
+var btn = byId('gCount');
+if (btn && !btn.disabled) btn.textContent = countButtonText();
+});
+byId('gCount').addEventListener('click', countGradesIntoPoints);
+byId('batchSave').addEventListener('click', saveBatch);
+byId('recList').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-del]') : null;
+if (!b) return;
+delRec(b.getAttribute('data-del'));
+});
+
+/* ---- 成绩排名 ---- */
+byId('scoreRankItem').addEventListener('change', function () {
+state.rankItem = this.value;
+state.rankDate = '';
+renderScoreRank();
+});
+byId('scoreRankDate').addEventListener('change', function () {
+state.rankDate = this.value;
+renderScoreRank();
+});
+byId('scoreRankAbsent').addEventListener('change', function () {
+state.rankAbsent = this.checked;
+renderScoreRank();
+});
+
+/* ---- 随机点名 ---- */
+byId('rollSeg').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('button[data-g]') : null;
+if (!b) return;
+state.rollGender = b.getAttribute('data-g');
+var btns = this.querySelectorAll('button');
+for (var i = 0; i < btns.length; i++) btns[i].className = btns[i] === b ? 'on' : '';
+state.rollUsed = [];
+renderRoll();
+});
+byId('rollBtn').addEventListener('click', doRoll);
+byId('rollNoRepeat').addEventListener('change', function () {
+state.rollUsed = [];
+renderRoll();
+});
+byId('rollPointChips').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('.chip') : null;
+if (!b) return;
+if (!state.rollLast) { toast('先抽一位学生'); return; }
+applyPoint(state.rollLast, parseInt(b.getAttribute('data-rv'), 10), '随机点名');
+});
+
+byId('searchInput').addEventListener('input', function () {
+state.q = this.value;
+renderGrid();
+});
+byId('genderFilter').addEventListener('change', function () {
+state.gender = this.value;
+renderGrid();
+});
+byId('sortSelect').addEventListener('change', function () {
+state.sort = this.value;
+renderGrid();
+});
+
+byId('editForm').addEventListener('submit', submitEdit);
+byId('editForm').addEventListener('input', function () {
+if (draftTimer) clearTimeout(draftTimer);
+draftTimer = setTimeout(saveDraft, 300);
+});
+byId('editForm').addEventListener('change', function () {
+if (draftTimer) clearTimeout(draftTimer);
+draftTimer = setTimeout(saveDraft, 300);
+});
+byId('closeModal').addEventListener('click', closeEdit);
+byId('cancelEdit').addEventListener('click', closeEdit);
+byId('editModal').addEventListener('click', function (e) {
+if (e.target === this) closeEdit();
+});
+
+byId('exportCsv').addEventListener('click', exportCsv);
+byId('exportJson').addEventListener('click', exportJson);
+byId('addDoc').addEventListener('click', addDoc);
+
+byId('btnFull').addEventListener('click', toggleFull);
+byId('btnZoom').addEventListener('click', toggleZoom);
+byId('btnRoom').addEventListener('click', function () {
+applyRoom(!state.room);
+toast(state.room ? '大屏模式：字更大，适合教室一体机' : '已退出大屏模式');
+});
+
+/* ---- 手机侧边抽屉 ---- */
+if (byId('btnMenu')) byId('btnMenu').addEventListener('click', function () { document.body.classList.toggle('nav-open'); });
+if (byId('navOpen')) byId('navOpen').addEventListener('click', function () { document.body.classList.add('nav-open'); });
+if (byId('navClose')) byId('navClose').addEventListener('click', function () { document.body.classList.remove('nav-open'); });
+if (byId('navMask')) byId('navMask').addEventListener('click', function () { document.body.classList.remove('nav-open'); });
+var gdHome = byId('gdHomeMenu');
+if (gdHome && gdHome.parentNode) gdHome.parentNode.addEventListener('click', function (e) {
+var c = e.target.closest ? e.target.closest('.gd-cat[data-sub]') : null;
+if (c) gdOpenSub(c.getAttribute('data-sub'));
+});
+if (byId('gdSubBack')) byId('gdSubBack').addEventListener('click', gdSubHome);
+if (byId('navTop')) byId('navTop').addEventListener('click', function () { window.scrollTo({ top: 0, behavior: 'smooth' }); });
+
+window.addEventListener('resize', function () {
+applyZoom(false);
+});
+}
+
+/* ================= 自动改卷 ================= */
+var DB_EXAM = 'exams';
+var DB_SHEET = 'sheets';
+var GD_RATIOS = [{ v: 1, label: '原样' }, { v: 0.5, label: '1/2' }, { v: 1 / 3, label: '1/3' }];
+var GD = {
+exams: [], sheets: [], examId: '', sheetName: '', ready: false, sync: 'off',
+editId: '', editQs: [], editWarns: [], photoPage: 0, wrongWho: '__all',
+saveTimer: null, uploading: false, classUploading: false, selfWriteAt: 0,
+scanPaper: [], scanAnswer: [],
+markOn: localStorage.getItem('wb_p7_gd_mark') !== '0', onlyWrong: false,
+autoSyncGrade: localStorage.getItem('wb_p7_gd_autosync') !== '0',
+paperMode: localStorage.getItem('wb_p7_gd_paper') || 'marked', paperIdx: 0, paperZoom: false,
+sheetModal: null
+};
+var GD_PHOTO = {};
+/* 已生成的批改卷：按答卷扫描件顺序，每人 2 页（第1页 1-18 题，第2页 19-25 题） */
+var GD_MARKED_PLAN = {
+'七年级生物期末真题': {
+per: 2,
+images: [],
+order: ['学生1','学生2','学生3','学生4','学生5','学生6','学生7','学生8','学生9','学生10',
+'学生11','学生12','学生13','学生14','学生15','学生16','学生17','学生18','学生19','学生20','学生21'],
+hint: '✓ 全对 · △ 部分对 · ✗ 错；图片版批改卷按当前已识别答案生成，如改动作答需重新生成'
+}
+};
+
+function gdUid() { return 'gd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+function gdNum(v) { var n = parseFloat(v); return isNaN(n) ? 0 : n; }
+function gdRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function gdTv(p, n) {
+var v = p ? p[n] : null;
+if (v == null) return '';
+if (typeof v === 'string') return v;
+if (typeof v === 'number') return String(v);
+return v && typeof v.text === 'string' ? v.text : '';
+}
+function gdRatioLabel(v) {
+for (var i = 0; i < GD_RATIOS.length; i++) if (Math.abs(GD_RATIOS[i].v - v) < 1e-6) return GD_RATIOS[i].label;
+return '1/3';
+}
+
+/* ---------- 题目解析 ---------- */
+function gdParseRaw(raw) {
+var lines = String(raw || '').replace(/\r/g, '').split('\n');
+var qs = [], cur = null, sec = { type: '', per: 0, each: 0 }, warns = [];
+function parseSec(line) {
+var m = line.match(/(选择题|填空题|判断题|非选择题|简答题)/);
+if (!m) return null;
+if (/^\s*\d+\s*[.、．)）]/.test(line)) return null;
+var t = m[1];
+var pb = line.match(/每空\s*(\d+(?:\.\d+)?)\s*分/);
+var pe = line.match(/每题\s*(\d+(?:\.\d+)?)\s*分/);
+return {
+type: t.indexOf('选择') >= 0 ? 'choice' : (t.indexOf('填空') >= 0 ? 'blank' : ''),
+per: pb ? parseFloat(pb[1]) : 0,
+each: pe ? parseFloat(pe[1]) : 0
+};
+}
+function flush() {
+if (!cur) return;
+var text = cur.lines.join('\n').trim();
+var no = cur.no;
+var ans = '';
+var am = text.match(/(?:参考答案|【答案】|答案)\s*[:：]?\s*([\s\S]*)$/);
+if (am) ans = String(am[1]).split(/【?\s*(?:解析|分析|详解)\s*[:：]?/)[0].split('\n')[0].trim();
+var totalM = text.match(/[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]/);
+var perM = text.match(/每空\s*(\d+(?:\.\d+)?)\s*分/);
+var tagM = text.match(/【\s*知识点\s*[:：]?\s*([^】]+)】/) || text.match(/#([^\s#，,。；;]+)/);
+var tag = tagM ? tagM[1].trim() : '';
+var type = sec.type;
+if (!type) type = /^[A-Fa-f]{1,4}$/.test(ans.replace(/\s/g, '')) ? 'choice' : 'blank';
+if (!ans) warns.push('第 ' + no + ' 题没找到答案');
+var q = { no: no, type: type, answer: '', score: 0, perBlank: 0, blanks: 1, tag: tag };
+if (type === 'choice') {
+q.answer = ans.toUpperCase().replace(/[^A-Z]/g, '');
+q.score = totalM ? parseFloat(totalM[1]) : (sec.each || 2);
+q.blanks = 1;
+} else {
+var parts = ans.split(/[|｜]/).map(function (x) { return x.trim(); });
+if (!parts.length) parts = [''];
+q.blanks = Math.max(1, parts.length);
+q.answer = parts.join('|');
+var pb = perM ? parseFloat(perM[1]) : (sec.per || 0);
+if (pb) { q.perBlank = pb; q.score = gdRound(pb * q.blanks); }
+else if (totalM) { q.score = parseFloat(totalM[1]); q.perBlank = gdRound(q.score / q.blanks); }
+else if (sec.each) { q.perBlank = sec.each; q.score = gdRound(sec.each * q.blanks); }
+else { q.perBlank = 2; q.score = gdRound(2 * q.blanks); }
+}
+if (q.score <= 0) q.score = 2;
+qs.push(q);
+cur = null;
+}
+lines.forEach(function (line) {
+var t = line.trim();
+if (!t) return;
+var ns = parseSec(t);
+if (ns) { flush(); sec = ns; return; }
+var qm = t.match(/^(\d+)\s*[.、．)）]\s*(.*)$/);
+if (qm) {
+flush();
+cur = { no: parseInt(qm[1], 10), lines: [qm[2] || ''] };
+return;
+}
+if (cur) cur.lines.push(t);
+});
+flush();
+return { qs: qs, warns: warns };
+}
+
+/* ---------- 判分 ---------- */
+function gdNorm(s) {
+return String(s == null ? '' : s)
+.replace(/[\uFF01-\uFF5E]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); })
+.replace(/\u3000/g, ' ')
+.replace(/\s+/g, '')
+.toLowerCase();
+}
+function gdChoice(s) {
+return String(s == null ? '' : s).toUpperCase().replace(/[^A-Z]/g, '').split('').sort().join('');
+}
+/* 去掉标点、括号、空格等干扰字符，只留文字和字母 */
+function gdSlim(s) {
+return gdNorm(s).replace(/[\[\]【】（）(){}《》<>、,，.。;；:：\-—–_\/\\'"“”‘’!?！？→←⇒=+]/g, '');
+}
+/* 「字母+名称」类答案（如 g 叶绿体）：拆成字母与名称；纯中文返回字母为空；纯字母返回 null */
+function gdSplitLT(s) {
+if (!s || /^[a-z]+$/.test(s)) return null;
+var m = /^([a-z])([^a-z].*)$/.exec(s);
+if (m) return { letter: m[1], name: m[2] };
+m = /^(.*[^a-z])([a-z])$/.exec(s);
+if (m) return { letter: m[2], name: m[1] };
+if (!/[a-z]/.test(s)) return { letter: '', name: s };
+return null;
+}
+/* 单个空的比对（严格模式）：必须写对才得分；多选字母（如 AD）顺序不限、少选多选算错；
+字母+名称的空（如 b细准焦螺旋），字母标号与名称必须同时写对（顺序、空格、括号不限），
+漏写字母标号或字母写错该空不得分；标准答案本身不含字母时，学生多写的字母不影响判定 */
+function gdBlankHit(arr, i, alts) {
+var s1 = gdSlim(arr[i] || '');
+if (!s1) return false;
+for (var j = 0; j < alts.length; j++) {
+var t1 = gdSlim(alts[j]);
+if (!t1) continue;
+if (s1 === t1) return true;
+if (/^[a-z]+$/.test(s1) && /^[a-z]+$/.test(t1) &&
+s1.split('').sort().join('') === t1.split('').sort().join('')) return true;
+var pa = gdSplitLT(s1), pb = gdSplitLT(t1);
+if (pa && pb && pa.name === pb.name) {
+if (!pb.letter) return true;
+if (pa.letter && pa.letter === pb.letter) return true;
+}
+}
+return false;
+}
+function gdGradeOne(q, ans, override) {
+var fullScore = Number(q.score) || 0;
+var hasOverride = override != null && override !== '' && isFinite(Number(override));
+if (hasOverride) {
+var manualScore = gdRound(Math.max(0, Math.min(fullScore, Number(override))));
+return { got: manualScore, full: fullScore, ok: manualScore === fullScore, manual: true };
+}
+if (q.type === 'choice') {
+var right = gdChoice(q.accept || q.answer);
+var got = gdChoice(ans);
+var ok = !!right && got === right;
+return { got: ok ? fullScore : 0, full: fullScore, ok: ok, manual: false };
+}
+/* 填空题：每个空单独算分，该空必须完全写对才得该空的分；错哪个空只扣那个空 */
+var rightParts = String(q.answer || '').split('|');
+/* 评分标准里的「可接受表述」优先：按空用 | 分隔、同一空多种写法用 / 分隔；未填则回落到标准答案 */
+var acceptParts = String(q.accept || '').split('|');
+/* 可接受表述必须与空数一一对应才启用，否则整题回落到标准答案，避免错位给分 */
+if (acceptParts.length !== rightParts.length) acceptParts = [];
+function gdAltsAt(idx) {
+var a = acceptParts.length > idx ? String(acceptParts[idx] || '').trim() : '';
+var src = a || String(rightParts[idx] || '');
+return src.split('/').map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+}
+var arr = [];
+if (Object.prototype.toString.call(ans) === '[object Array]') arr = ans.slice();
+else arr = String(ans == null ? '' : ans).split('|');
+var hitCount = 0;
+for (var i = 0; i < rightParts.length; i++) {
+if (gdBlankHit(arr, i, gdAltsAt(i))) hitCount++;
+}
+var allOk = rightParts.length > 0 && hitCount === rightParts.length;
+var perList = Object.prototype.toString.call(q.perBlanks) === '[object Array]' ? q.perBlanks : null;
+var earned;
+if (perList && perList.length === rightParts.length) {
+var partSum = 0;
+for (var bi = 0; bi < rightParts.length; bi++) {
+if (gdBlankHit(arr, bi, gdAltsAt(bi))) partSum += Number(perList[bi]) || 0;
+}
+earned = gdRound(Math.min(fullScore, partSum));
+} else {
+var per = Number(q.perBlank) || (rightParts.length ? fullScore / rightParts.length : 0);
+earned = allOk ? fullScore : gdRound(Math.min(fullScore, hitCount * per));
+}
+return { got: earned, full: fullScore, ok: allOk, hit: hitCount, blanks: rightParts.length, manual: false };
+}
+function gdAnsText(q, ans) {
+if (q.type === 'choice') return String(ans == null ? '' : ans).toUpperCase().replace(/[^A-Z]/g, '');
+if (Object.prototype.toString.call(ans) === '[object Array]') return ans.join('|');
+return String(ans == null ? '' : ans);
+}
+function gdGradeSheet(sh, exam) {
+var detail = [], total = 0, full = 0, wrong = 0;
+(exam.qs || []).forEach(function (q) {
+var ans = (sh.answers || {})[q.no];
+var r = gdGradeOne(q, ans, (sh.scoreOverrides || {})[q.no]);
+total += r.got; full += q.score;
+if (!r.ok) wrong++;
+detail.push({ no: q.no, type: q.type, got: r.got, full: q.score, ok: r.ok, hit: r.hit || 0, blanks: r.blanks || 0, ans: gdAnsText(q, ans), right: q.answer, manual: !!r.manual });
+});
+var autoTotal = gdRound(total);
+var hasTotalOverride = sh.totalOverride !== undefined && sh.totalOverride !== null && sh.totalOverride !== '';
+if (hasTotalOverride) total = Number(sh.totalOverride);
+return { detail: detail, total: gdRound(total), autoTotal: autoTotal, full: gdRound(full), wrong: wrong, totalManual: hasTotalOverride };
+}
+function gdAnswerShow(q) {
+if (q.type === 'choice') return q.answer;
+return String(q.answer || '').split('|').map(function (x, i) { return '第' + (i + 1) + '空 ' + x.replace(/\//g, ' / '); }).join('；');
+}
+
+/* ---------- 本机读写 ---------- */
+function gdCloudList(dbId, cb) {
+if (!db) { cb([]); return; }
+var acc = [];
+(function pull(cursor, guard) {
+var q = { databaseId: dbId, pageSize: 200 };
+if (cursor) q.startCursor = cursor;
+db.query(q).then(function (res) {
+acc = acc.concat(res.results || []);
+if (res.hasMore && res.nextCursor && res.nextCursor !== cursor && guard < 20 && (res.results || []).length) pull(res.nextCursor, guard + 1);
+else cb(acc);
+}).catch(function (err) { console.error('[gd] 读取失败', err); cb(null); });
+})('', 0);
+}
+function gdAttachList(v) {
+var out = [];
+if (!v) return out;
+var list = Object.prototype.toString.call(v) === '[object Array]' ? v
+: (Object.prototype.toString.call(v.attachment) === '[object Array]' ? v.attachment : (v.attachment ? [v.attachment] : []));
+list.forEach(function (a) {
+if (!a) return;
+out.push({ name: String(a.name || '扫描件'), attachmentId: String(a.attachmentId || ''), type: String(a.fileType || ''), size: Number(a.fileSize) || 0 });
+});
+return out;
+}
+function gdScanCopy(s) {
+return { name: String(s.name || '扫描件'), attachmentId: String(s.attachmentId || ''), type: String(s.type || ''), size: Number(s.size) || 0 };
+}
+function gdScanSize(n) {
+n = Number(n) || 0;
+if (!n) return '';
+return n >= 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.max(1, Math.round(n / 1024)) + 'KB';
+}
+function gdExamFromRecord(r) {
+var p = (r && r.properties && typeof r.properties === 'object') ? r.properties : (r || {});
+var cfg = {};
+try { cfg = JSON.parse(gdTv(p, '配置') || '{}') || {}; } catch (e) { cfg = {}; }
+return {
+id: String(r._id || r.recordId || gdUid()),
+recId: String(r._id || r.recordId || ''),
+name: gdTv(p, '名称') || '未命名考试',
+date: gdTv(p, '日期') || todayStr(),
+grade: gdTv(p, '年级') || '七年级',
+subject: gdTv(p, '科目') || '生物',
+qs: Object.prototype.toString.call(cfg.qs) === '[object Array]' ? cfg.qs : [],
+ratio: typeof cfg.ratio === 'number' ? cfg.ratio : 1 / 3,
+rules: Object.prototype.toString.call(cfg.rules) === '[object Array]' ? cfg.rules : [],
+rubricAt: gdTv(p, '配置') && cfg.rubricAt ? String(cfg.rubricAt) : '',
+updated: gdTv(p, '更新时间'),
+scans: { paper: gdAttachList(p['试卷扫描件']), answer: gdAttachList(p['答案扫描件']), sheets: gdAttachList(p['答卷扫描件']) }
+};
+}
+function gdSheetFromRecord(r) {
+var p = (r && r.properties && typeof r.properties === 'object') ? r.properties : (r || {});
+var ans = {};
+try { ans = JSON.parse(gdTv(p, '答案') || '{}') || {}; } catch (e) { ans = {}; }
+var scoreOverrides = {};
+var totalOverride;
+if (ans && typeof ans === 'object' && ans.__scores__ && typeof ans.__scores__ === 'object') {
+scoreOverrides = ans.__scores__;
+delete ans.__scores__;
+}
+if (ans && typeof ans === 'object' && Object.prototype.hasOwnProperty.call(ans, '__total__')) {
+totalOverride = ans.__total__;
+delete ans.__total__;
+}
+var photos = [];
+var pv = p['照片'];
+var list = pv && Object.prototype.toString.call(pv.attachment) === '[object Array]' ? pv.attachment : (pv && pv.attachment ? [pv.attachment] : []);
+list.forEach(function (a) {
+photos.push({ name: String(a.name || '答卷'), attachmentId: String(a.attachmentId || ''), type: String(a.fileType || ''), size: Number(a.fileSize) || 0 });
+});
+return {
+id: String(r._id || r.recordId || gdUid()),
+recId: String(r._id || r.recordId || ''),
+examId: gdTv(p, '考试ID'),
+name: gdTv(p, '姓名'),
+grade: gdTv(p, '年级'),
+answers: ans && typeof ans === 'object' ? ans : {},
+scoreOverrides: scoreOverrides,
+totalOverride: totalOverride,
+photos: photos,
+status: gdTv(p, '识别状态') || (photos.length ? '待识别' : '未上传'),
+counted: gdTv(p, '计入标记'),
+updated: gdTv(p, '更新时间')
+};
+}
+function gdExamProps(ex) {
+var scans = ex.scans || { paper: [], answer: [], sheets: [] };
+function scanProp(list) {
+return { attachment: (list || []).map(function (a) {
+return { name: a.name, attachmentId: a.attachmentId, fileType: a.type || '', fileSize: a.size || 0, mediaType: /^image\//i.test(a.type || '') ? 'image' : 'file' };
+}) };
+}
+return {
+'名称': { text: ex.name },
+'日期': { text: ex.date },
+'年级': { text: ex.grade },
+'科目': { text: ex.subject },
+'配置': { text: JSON.stringify({ qs: ex.qs || [], ratio: ex.ratio || 1 / 3, rules: ex.rules || [], rubricAt: ex.rubricAt || '' }) },
+'试卷扫描件': scanProp(scans.paper),
+'答案扫描件': scanProp(scans.answer),
+'答卷扫描件': scanProp(scans.sheets),
+'更新时间': { text: todayStr() }
+};
+}
+function gdSheetProps(sh) {
+var answerData = Object.assign({}, sh.answers || {});
+var overrides = sh.scoreOverrides || {};
+if (Object.keys(overrides).length) answerData.__scores__ = overrides;
+if (sh.totalOverride !== undefined && sh.totalOverride !== null && sh.totalOverride !== '') answerData.__total__ = sh.totalOverride;
+var p = {
+'考试ID': { text: sh.examId || '' },
+'姓名': { text: sh.name || '' },
+'年级': { text: sh.grade || '' },
+'答案': { text: JSON.stringify(answerData) },
+'识别状态': { text: sh.status || '未上传' },
+'计入标记': { text: sh.counted || '' },
+'更新时间': { text: todayStr() }
+};
+if (sh.photos && sh.photos.length) {
+p['照片'] = { attachment: sh.photos.map(function (a) {
+return { name: a.name, attachmentId: a.attachmentId, fileType: a.type || '', fileSize: a.size || 0, mediaType: /^image\//i.test(a.type || '') ? 'image' : 'file' };
+}) };
+}
+return p;
+}
+function gdLoad(cb) {
+if (!db) { GD.sync = 'off'; GD.ready = true; gdRenderAll(); if (cb) cb(); return; }
+GD.sync = 'busy';
+gdRenderSync();
+gdCloudList(DB_EXAM, function (exRows) {
+if (exRows) GD.exams = exRows.map(gdExamFromRecord).sort(function (a, b) { return String(b.date + b.updated).localeCompare(String(a.date + a.updated)); });
+gdCloudList(DB_SHEET, function (shRows) {
+if (shRows) GD.sheets = shRows.map(gdSheetFromRecord);
+GD.sync = (exRows && shRows) ? 'ok' : 'off';
+GD.ready = true;
+if (!GD.examId || !gdExamById(GD.examId)) GD.examId = GD.exams.length ? GD.exams[0].id : '';
+gdRenderAll();
+if (cb) cb();
+});
+});
+}
+function gdSaveExamCloud(ex, done) {
+if (!db) { toast('本机存储异常'); if (done) done(false); return; }
+GD.selfWriteAt = Date.now();
+var props = gdExamProps(ex);
+var req = ex.recId
+? db.updateRecord({ databaseId: DB_EXAM, recordId: ex.recId, properties: props })
+: db.addRecord({ databaseId: DB_EXAM, properties: props });
+req.then(function (r) {
+if (!ex.recId && r && (r.id || r._id)) { ex.recId = String(r.id || r._id); ex.id = ex.recId; }
+GD.sync = 'ok';
+GD.selfWriteAt = Date.now();
+if (done) done(true);
+}).catch(function (err) {
+console.error('[gd] 考试保存失败', err);
+GD.sync = 'off';
+toast('考试保存失败，请检查浏览器存储');
+if (done) done(false);
+});
+}
+function gdHasSheetData(sh) {
+return !!sh && (Object.keys(sh.answers || {}).length > 0 || Object.keys(sh.scoreOverrides || {}).length > 0 || (sh.totalOverride !== undefined && sh.totalOverride !== null && sh.totalOverride !== ''));
+}
+function gdRenderSaveState(sh) {
+var el = byId('gdSaveState');
+if (!el) return;
+if (!sh || GD.sheetName !== sh.name) { el.className = 'gd-save-state'; el.textContent = '修改后自动保存'; return; }
+var dirty = (sh._rev || 0) > (sh._savedRev || 0);
+if (sh._saving || dirty) {
+el.className = 'gd-save-state busy';
+el.textContent = sh._saving ? '正在保存…' : '有改动，等待自动保存…';
+} else if (sh._saveError) {
+el.className = 'gd-save-state err';
+el.textContent = '保存失败，请点「保存这份」重试';
+} else if (sh._savedAt) {
+el.className = 'gd-save-state ok';
+var d = new Date(sh._savedAt);
+var hh = String(d.getHours()).padStart(2, '0'), mm = String(d.getMinutes()).padStart(2, '0');
+el.textContent = '已保存 ' + hh + ':' + mm + (sh._gradeSynced ? ' · 成绩已同步' : '');
+} else {
+el.className = 'gd-save-state';
+el.textContent = '修改后自动保存';
+}
+}
+function gdSyncSheetGrade(sh, cb) {
+var ex = gdExamById(sh.examId);
+if (!ex || !gdHasSheetData(sh)) { if (cb) cb(true, '无需同步'); return; }
+if (!db) { if (cb) cb(false, '本机存储异常'); return; }
+var g = gdGradeSheet(sh, ex);
+gdCloudList(DB_GRADE, function (recs) {
+if (!recs) { if (cb) cb(false, '成绩表读取失败'); return; }
+var found = '';
+recs.forEach(function (rc) {
+var p = (rc && rc.properties && typeof rc.properties === 'object') ? rc.properties : (rc || {});
+if (gdTv(p, G_SUB) !== ex.subject || gdTv(p, G_ITEM) !== ex.name || fmtDay(gdTv(p, G_DATE)) !== ex.date || gdTv(p, G_STU) !== sh.name) return;
+found = String(rc._id || rc.record_id || '');
+});
+var props = gradePayload(sh.name, ex.subject, ex.name, g.total, '分', ex.date, sh.status === '已确认' ? '自动改卷·已确认' : '自动改卷·复核修改');
+var req = found ? db.updateRecord({ databaseId: DB_GRADE, recordId: found, properties: props }) : db.addRecord({ databaseId: DB_GRADE, properties: props });
+req.then(function () {
+if (byId('view-grade') && byId('view-grade').classList.contains('active') && typeof loadRecs === 'function') loadRecs(function () { if (typeof refreshAll === 'function') refreshAll(); });
+if (cb) cb(true, '成绩已同步');
+}).catch(function (err) {
+console.error('[gd] 单人成绩同步失败', err);
+if (cb) cb(false, '成绩同步失败');
+});
+});
+}
+function gdSaveSheet(sh, done) {
+if (!db) { if (done) done(false, '本机存储异常'); return; }
+var rev = sh._rev || 0;
+if (sh._saving) {
+if (done) (sh._saveWaiters || (sh._saveWaiters = [])).push(done);
+gdRenderSaveState(sh);
+return;
+}
+sh._saving = true;
+sh._saveError = false;
+GD.selfWriteAt = Date.now();
+gdRenderSaveState(sh);
+var props = gdSheetProps(sh);
+var req = sh.recId
+? db.updateRecord({ databaseId: DB_SHEET, recordId: sh.recId, properties: props })
+: db.addRecord({ databaseId: DB_SHEET, properties: props });
+function finish(ok, message) {
+sh._saving = false;
+if (ok) {
+sh._savedRev = rev;
+sh._savedAt = Date.now();
+sh._saveError = false;
+sh._gradeSynced = !!message && message.indexOf('成绩已同步') >= 0;
+GD.sync = 'ok';
+GD.selfWriteAt = Date.now();
+} else {
+sh._saveError = true;
+GD.sync = 'off';
+}
+gdRenderSaveState(sh);
+if (ok && (sh._rev || 0) > rev) {
+var prior = sh._saveWaiters || [];
+sh._saveWaiters = [];
+gdSaveSheet(sh, function (ok2, msg2) {
+prior.forEach(function (fn) { fn(ok2, msg2 || ''); });
+if (done) done(ok2, msg2 || '');
+});
+return;
+}
+var waiters = sh._saveWaiters || [];
+sh._saveWaiters = [];
+waiters.forEach(function (fn) { fn(ok, message || ''); });
+if (done) done(ok, message || '');
+}
+req.then(function (r) {
+if (!sh.recId && r && (r.id || r._id)) sh.recId = String(r.id || r._id);
+if (GD.autoSyncGrade && gdHasSheetData(sh)) {
+gdSyncSheetGrade(sh, function (syncOk, message) { finish(true, syncOk ? message : '作答已保存，成绩同步失败'); });
+} else {
+finish(true, '作答已保存');
+}
+}).catch(function (err) {
+console.error('[gd] 答卷保存失败', err);
+toast('本机存储异常，答卷还没保存');
+finish(false, '保存失败');
+});
+}
+
+/* ---------- 数据辅助 ---------- */
+function gdExam() { return gdExamById(GD.examId); }
+function gdExamById(id) {
+for (var i = 0; i < GD.exams.length; i++) if (GD.exams[i].id === id) return GD.exams[i];
+return null;
+}
+function gdStudentsOf(exam) {
+var out = [];
+state.rows.forEach(function (r) {
+if (!exam || gradeOf(r) === exam.grade) out.push(studentName(r));
+});
+return out;
+}
+function gdSheetOf(examId, name, create) {
+for (var i = 0; i < GD.sheets.length; i++) {
+if (GD.sheets[i].examId === examId && GD.sheets[i].name === name) return GD.sheets[i];
+}
+if (!create) return null;
+var ex = gdExamById(examId);
+var sh = { id: gdUid(), recId: '', examId: examId, name: name, grade: ex ? ex.grade : '', answers: {}, photos: [], status: '未上传', counted: '', updated: '' };
+GD.sheets.push(sh);
+return sh;
+}
+function gdExamFull(ex) {
+var full = 0;
+((ex && ex.qs) || []).forEach(function (q) { full += gdNum(q.score); });
+return gdRound(full);
+}
+function gdExamSummary(ex) {
+var ch = 0, bl = 0, chs = 0, bls = 0, blanks = 0;
+((ex && ex.qs) || []).forEach(function (q) {
+if (q.type === 'choice') { ch++; chs += gdNum(q.score); }
+else { bl++; bls += gdNum(q.score); blanks += gdNum(q.blanks) || 1; }
+});
+return { ch: ch, bl: bl, chs: gdRound(chs), bls: gdRound(bls), blanks: blanks, full: gdRound(chs + bls) };
+}
+function gdAllGrades(ex) {
+var out = [];
+gdStudentsOf(ex).forEach(function (n) {
+var sh = gdSheetOf(ex.id, n, false);
+if (!sh) return;
+if (!gdHasSheetData(sh)) return;
+var g = gdGradeSheet(sh, ex);
+out.push({ name: n, sh: sh, total: g.total, full: g.full, wrong: g.wrong, detail: g.detail });
+});
+return out;
+}
+function gdWrongListFor(name) {
+var ex = gdExam(); if (!ex) return null;
+var sh = gdSheetOf(ex.id, name, false);
+if (!sh || !gdHasSheetData(sh)) return null;
+var g = gdGradeSheet(sh, ex);
+var out = [];
+g.detail.forEach(function (d, i) {
+if (d.ok) return;
+var q = ex.qs[i];
+out.push({ no: q.no, type: q.type, mine: d.ans || '未答', got: d.got, full: d.full, tag: q.tag || '', q: q });
+});
+return out;
+}
+
+/* ---------- 渲染 ---------- */
+function gdRenderSync() {
+var el = byId('gdSync');
+if (!el) return;
+el.className = 'kb-sync ' + GD.sync;
+el.textContent = GD.sync === 'ok' ? '已存本机' : (GD.sync === 'busy' ? '保存中…' : '待保存');
+}
+function gdRenderExamBar() {
+var sel = byId('gdExamSel');
+if (sel) {
+if (!GD.exams.length) sel.innerHTML = '<option value="">还没有考试，点右侧「新建考试」</option>';
+else sel.innerHTML = GD.exams.map(function (e) {
+return '<option value="' + escapeHtml(e.id) + '"' + (e.id === GD.examId ? ' selected' : '') + '>' + escapeHtml(e.name) + ' · ' + escapeHtml(e.date) + '</option>';
+}).join('');
+sel.value = GD.examId || '';
+}
+var ex = gdExam();
+var sub = byId('gdSub');
+var hasScan = !!(ex && ex.scans && ((ex.scans.paper && ex.scans.paper.length) || (ex.scans.answer && ex.scans.answer.length)));
+if (sub) sub.textContent = ex ? (ex.qs.length ? ('共 ' + ex.qs.length + ' 题 · 满分 ' + gdExamFull(ex) + ' 分') : (hasScan ? '题目待识别（已上传扫描件）' : '还没有题目')) : '先新建一场考试';
+var meta = byId('gdMeta');
+if (meta) {
+if (!ex) meta.innerHTML = '<span class="gd-empty">还没有考试。点「新建考试」，上传试卷和答案扫描件（或粘贴题目），就能开始拍照改卷。</span>';
+else if (!ex.qs.length) {
+var pn = ex.scans && ex.scans.paper ? ex.scans.paper.length : 0;
+var an = ex.scans && ex.scans.answer ? ex.scans.answer.length : 0;
+meta.innerHTML =
+'<span class="gd-chip">' + escapeHtml(ex.grade) + ' · ' + escapeHtml(ex.subject) + '</span>' +
+'<span class="gd-chip">' + escapeHtml(ex.date) + '</span>' +
+'<div class="gd-pending">题目待识别：' +
+(hasScan ? ('已上传 ' + (pn ? '试卷扫描件 ' + pn + ' 份' : '') + (pn && an ? '、' : '') + (an ? '答案扫描件 ' + an + ' 份' : '') + '。') : '还没有题目。') +
+'点上方「复制识别指令」发给小台，识别完成后刷新就能看到题目；也可以点「编辑题目」手动粘贴。</div>';
+}
+else {
+var s = gdExamSummary(ex);
+meta.innerHTML =
+'<span class="gd-chip">' + escapeHtml(ex.grade) + ' · ' + escapeHtml(ex.subject) + '</span>' +
+'<span class="gd-chip">' + escapeHtml(ex.date) + '</span>' +
+'<span class="gd-chip">选择题 ' + s.ch + ' 题 / ' + s.chs + ' 分</span>' +
+'<span class="gd-chip">填空题 ' + s.bl + ' 题 / ' + s.bls + ' 分（' + s.blanks + ' 空）</span>' +
+'<span class="gd-chip">计入比例 ' + gdRatioLabel(ex.ratio) + '</span>' +
+(ex.rubricAt ? '<span class="gd-chip">评分标准 ' + escapeHtml(ex.rubricAt) + '</span>' : '');
+}
+}
+}
+function gdRenderStudents() {
+var box = byId('gdStudents');
+if (!box) return;
+var ex = gdExam();
+if (!ex) { box.innerHTML = '<div class="gd-empty">新建考试后，这里会列出本年级学生。</div>'; if (byId('gdSheetSub')) byId('gdSheetSub').textContent = '—'; return; }
+var names = gdStudentsOf(ex);
+var up = 0, rec = 0, conf = 0;
+var html = names.map(function (n) {
+var sh = gdSheetOf(ex.id, n, false);
+var st = sh ? sh.status : '未上传';
+if (sh && sh.photos.length) up++;
+if (st === '已识别') rec++;
+if (st === '已确认') conf++;
+var g = sh && Object.keys(sh.answers || {}).length ? gdGradeSheet(sh, ex) : null;
+var cls = st === '已确认' ? 'ok' : (st === '已识别' ? 'rec' : (st === '待识别' ? 'wait' : ''));
+var on = n === GD.sheetName ? ' on' : '';
+return '<div class="gd-stu' + on + '" data-name="' + escapeHtml(n) + '">' +
+'<div class="gd-stu-name">' + escapeHtml(n) + '</div>' +
+'<div class="gd-stu-meta"><span class="gd-badge ' + cls + '">' + escapeHtml(st) + '</span>' +
+(g ? '<span class="gd-stu-score">' + g.total + '/' + g.full + '</span>' : '') +
+(g && g.wrong ? '<span class="gd-stu-wrong">错 ' + g.wrong + ' 题</span>' : '') + '</div>' +
+(sh && sh.photos.length ? '<span class="gd-stu-cam">已拍 ' + sh.photos.length + ' 张</span>' : '') +
+'</div>';
+}).join('');
+box.innerHTML = html || '<div class="gd-empty">本年级还没有学生名单。<button class="btn" style="margin-top:10px" id="btnRosterEmpty" type="button">＋ 导入学生名单</button></div>';
+var sub = byId('gdSheetSub');
+if (sub) sub.textContent = '共 ' + names.length + ' 人 · 已上传 ' + up + ' · 已识别 ' + rec + ' · 已确认 ' + conf;
+}
+function gdPhotoUrl(aid, isPdf, cb, nodeId) {
+if (!aid) { cb(''); return; }
+if (GD_PHOTO[aid]) { cb(GD_PHOTO[aid] === '__fail' ? '' : GD_PHOTO[aid]); return; }
+if (!db) { cb(''); return; }
+var fn = isPdf && db.getDownloadUrl ? db.getDownloadUrl : db.getPreviewUrl;
+if (!fn) { cb(''); return; }
+fn.call(db, { nodeId: nodeId || DB_SHEET, attachmentId: aid }).then(function (r) {
+var u = r && (r.previewUrl || r.downloadUrl || r.url) || '';
+GD_PHOTO[aid] = u || '__fail';
+cb(u);
+}).catch(function () { GD_PHOTO[aid] = '__fail'; cb(''); });
+}
+function gdRenderPhoto(sh) {
+var box = byId('gdPhoto');
+if (!box) return;
+if (!sh.photos.length) {
+box.innerHTML = '<div class="gd-photo-empty">还没有答卷照片<br><span>点上方「拍照 / 上传答卷」拍照或选扫描件</span></div>';
+box.setAttribute('data-pg', '');
+box.setAttribute('data-name', '');
+return;
+}
+var pg = Math.min(Math.max(0, GD.photoPage || 0), sh.photos.length - 1);
+var a = sh.photos[pg];
+var isImg = /^image\//i.test(a.type || '') || /\.(jpe?g|png|webp|heic|bmp)$/i.test(a.name || '');
+var tabs = '';
+if (sh.photos.length > 1) {
+tabs = '<div class="gd-ptabs">' + sh.photos.map(function (p, i) {
+return '<button type="button" class="gd-ptab' + (i === pg ? ' on' : '') + '" data-pg="' + i + '">第' + (i + 1) + '页</button>';
+}).join('') + '</div>';
+}
+var body;
+var cached = GD_PHOTO[a.attachmentId];
+if (cached === undefined) {
+body = '<div class="gd-photo-empty">正在读取本机照片…</div>';
+gdPhotoUrl(a.attachmentId, !isImg, function () {
+var box2 = byId('gdPhoto');
+if (box2 && box2.getAttribute('data-pg') === String(pg) && box2.getAttribute('data-name') === sh.name) gdRenderPhoto(sh);
+});
+} else if (cached === '__fail') {
+body = '<div class="gd-photo-empty">照片预览地址获取失败<br><span>请检查浏览器存储空间后点「刷新本机数据」</span></div>';
+} else if (isImg) {
+body = '<a href="' + cached + '" target="_blank" rel="noopener"><img class="gd-photo-img" src="' + cached + '" alt="' + escapeHtml(a.name || '答卷') + '"></a>';
+} else {
+body = '<iframe class="gd-pdf" src="' + cached + '" title="答卷"></iframe>';
+}
+box.setAttribute('data-pg', String(pg));
+box.setAttribute('data-name', sh.name);
+box.innerHTML = tabs + '<div class="gd-photo-body">' + body + '</div>' +
+'<div class="gd-photo-foot">共 ' + sh.photos.length + ' 张 · 点图片可放大查看</div>';
+}
+function gdMarkedScan(ex) {
+var list = ex && ex.scans && ex.scans.sheets ? ex.scans.sheets : [];
+for (var i = 0; i < list.length; i++) {
+if (/批改卷/.test(list[i].name || '')) return list[i];
+}
+return null;
+}
+function gdMarkedPlan(ex) {
+if (!ex) return null;
+var p = GD_MARKED_PLAN[ex.name], at = gdMarkedScan(ex);
+if (!p || !at || !at.attachmentId) return null;
+return { plan: p, attach: at };
+}
+function gdMarkedPages(ex, name) {
+var m = gdMarkedPlan(ex);
+if (!m) return null;
+var i = m.plan.order.indexOf(name);
+if (i < 0) return null;
+var per = m.plan.per || 2;
+return { start: i * per + 1, count: per };
+}
+function gdRenderPaperTabs() {
+var el = byId('gdPaperTabs'); if (!el) return;
+var m = gdMarkedPlan(gdExam());
+if (!m) { el.innerHTML = ''; return; }
+var mode = GD.paperMode === 'photo' ? 'photo' : 'marked';
+el.innerHTML = '<button type="button" class="gd-paper-tab' + (mode === 'marked' ? ' on' : '') + '" data-pmode="marked">原卷批改（✓/❌）</button>' +
+'<button type="button" class="gd-paper-tab' + (mode === 'photo' ? ' on' : '') + '" data-pmode="photo">答卷照片 / 原扫描件</button>';
+}
+function gdRenderMarkedPaper() {
+var box = byId('gdPhoto'); if (!box) return;
+var ex = gdExam(), m = gdMarkedPlan(ex);
+if (!ex || !m || GD.paperMode === 'photo') {
+gdRenderPhoto(gdSheetOf(ex ? ex.id : '', GD.sheetName, true));
+return;
+}
+if (!GD.sheetName) {
+box.innerHTML = '<div class="gd-photo-empty">点上面的学生姓名，这里展示其原卷的 ✓/❌ 批改页</div>';
+return;
+}
+var pages = gdMarkedPages(ex, GD.sheetName);
+if (!pages) {
+box.innerHTML = '<div class="gd-photo-empty">该学生不在批改卷名单中，可切到「答卷照片 / 原扫描件」查看</div>';
+return;
+}
+var idx = Math.min(Math.max(0, GD.paperIdx || 0), pages.count - 1);
+var pg = pages.start + idx;
+var imgAid = m.plan.images ? m.plan.images[pg - 1] : '';
+var cached = imgAid ? GD_PHOTO[imgAid] : '__fail';
+var url = cached && cached !== '__fail' ? cached : '';
+var tabs = '<div class="gd-paper-bar">' +
+'<span class="gd-paper-tag">' + escapeHtml(GD.sheetName) + ' · 第 ' + (idx + 1) + '/' + pages.count + ' 页（全卷第 ' + pg + ' 页）</span>' +
+'<button type="button" class="btn ghost" data-pgstep="-1"' + (idx === 0 ? ' disabled' : '') + '>← 上一页</button>' +
+'<button type="button" class="btn ghost" data-pgstep="1"' + (idx >= pages.count - 1 ? ' disabled' : '') + '>下一页 →</button>' +
+'<button type="button" class="btn ghost" data-pzoom="1">' + (GD.paperZoom ? '还原大小' : '放大') + '</button>' +
+(url ? '<a class="btn ghost" href="' + url + '" target="_blank" rel="noopener">打开原图 / 打印</a>' : '') +
+'</div>';
+var body;
+if (url) {
+body = '<div class="gd-paper-imgwrap' + (GD.paperZoom ? ' zoom' : '') + '">' +
+'<a href="' + url + '" target="_blank" rel="noopener"><img class="gd-paper-img" src="' + url + '" alt="' + escapeHtml(GD.sheetName) + ' 批改卷第' + pg + '页"></a></div>';
+} else if (cached === '__fail') {
+body = '<div class="gd-photo-empty">批改卷图片地址获取失败<br><span>请检查浏览器存储空间后点「刷新本机数据」</span></div>';
+} else {
+body = '<div class="gd-photo-empty">正在读取本机批改卷…</div>';
+gdPhotoUrl(imgAid, false, function () {
+if (byId('gdPhoto')) gdRenderMarkedPaper();
+}, DB_EXAM);
+}
+box.innerHTML = tabs + '<div class="gd-photo-body">' + body + '</div>' +
+'<div class="gd-photo-foot">' + escapeHtml(m.plan.hint || '✓ 全对 · △ 部分对 · ✗ 错') + '</div>';
+}
+function gdRenderReview() {
+var ex = gdExam();
+var nameEl = byId('gdRevName'), scoreEl = byId('gdRevScore');
+var box = byId('gdAnswers'), photoBox = byId('gdPhoto');
+if (!box || !photoBox) return;
+var stuSel = byId('gdRevStudent');
+if (stuSel && ex) {
+var names = gdStudentsOf(ex);
+stuSel.innerHTML = '<option value="">— 选择学生 —</option>' + names.map(function (n) { return '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + '</option>'; }).join('');
+stuSel.value = GD.sheetName || '';
+}
+var totalBox = byId('gdTotalEdit');
+if (!ex || !GD.sheetName) {
+txt(nameEl, '—'); txt(scoreEl, '请选择学生');
+if (totalBox) totalBox.hidden = true;
+box.innerHTML = '<div class="gd-empty">在右上角选择学生，或点上面任意一个学生，即可修改答案、逐题分和总分。</div>';
+photoBox.innerHTML = '';
+return;
+}
+if (totalBox) totalBox.hidden = false;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+txt(nameEl, GD.sheetName);
+var g = gdGradeSheet(sh, ex);
+var hasAns = gdHasSheetData(sh);
+if (scoreEl) {
+scoreEl.innerHTML = hasAns
+? ('得分 <b>' + g.total + '</b> / ' + g.full + ' ' + (g.totalManual ? '<span class="gd-manual-badge">人工总分</span>' : '') + ' <span class="gd-badge ' + (sh.status === '已确认' ? 'ok' : 'rec') + '">' + escapeHtml(sh.status) + '</span>')
+: ('<span class="gd-badge ' + (sh.status === '待识别' ? 'wait' : '') + '">' + escapeHtml(sh.status) + '</span>');
+}
+var totalInput = byId('gdTotalScore');
+if (totalInput && document.activeElement !== totalInput) { totalInput.max = g.full; totalInput.value = g.totalManual ? g.total : ''; totalInput.placeholder = '自动 ' + g.autoTotal; }
+gdRenderPaperTabs();
+gdRenderMarkedPaper();
+var html = '';
+ex.qs.forEach(function (q) {
+var r = gdGradeOne(q, (sh.answers || {})[q.no], (sh.scoreOverrides || {})[q.no]);
+if (GD.onlyWrong && r.ok) return;
+var resCls = r.ok ? 'ok' : (r.got > 0 ? 'half' : 'bad');
+var resTxt = GD.markOn ? ((r.ok ? '✓ ' : (r.got > 0 ? '△ ' : '✗ ')) + (r.got > 0 ? '+' + r.got : '0')) : (r.got > 0 ? ('+' + r.got) : '0');
+var qCls = GD.markOn ? (r.ok ? '' : (r.got > 0 ? ' gd-q-half' : ' gd-q-bad')) : '';
+var noteTxt = (q.type === 'blank' && !r.ok && r.hit > 0) ? ('对 ' + r.hit + '/' + r.blanks + ' 空，错 ' + (r.blanks - r.hit) + ' 空') : '';
+html += '<div class="gd-q' + qCls + '" data-q="' + q.no + '">' +
+'<div class="gd-qhead"><b>' + q.no + '</b><span class="gd-qtype">' + (q.type === 'choice' ? '选择' : '填空') + '</span>' +
+'<span class="gd-qright">答案：' + escapeHtml(gdAnswerShow(q)) + '</span>' +
+'<span class="gd-qres ' + resCls + '" data-res="' + q.no + '">' + resTxt + '</span>' +
+'<span class="gd-qfull">/' + q.score + '分</span>' +
+'<span class="gd-qnote" data-note="' + q.no + '">' + noteTxt + '</span>' +
+(r.manual ? '<span class="gd-manual-badge">人工改分</span>' : '') +
+'<span class="gd-score-edit"><input class="field gd-score-input" type="number" min="0" max="' + q.score + '" step="0.5" inputmode="decimal" data-score="' + q.no + '" value="' + r.got + '" aria-label="第' + q.no + '题人工得分">' +
+((sh.scoreOverrides || {})[q.no] != null ? '<button type="button" class="gd-score-reset" data-score-reset="' + q.no + '">恢复自动</button>' : '') + '</span></div>';
+if (q.type === 'choice') {
+var right = gdChoice(q.answer);
+var opts = 'ABCD';
+if (right.indexOf('E') >= 0) opts += 'E';
+if (right.indexOf('F') >= 0) opts += 'F';
+var cur = gdChoice((sh.answers || {})[q.no] || '');
+html += '<div class="gd-picks">';
+opts.split('').forEach(function (L) {
+html += '<button type="button" class="gd-pick' + (cur.indexOf(L) >= 0 ? ' on' : '') + '" data-pick="' + q.no + '" data-v="' + L + '">' + L + '</button>';
+});
+html += '</div>';
+} else {
+var arr = [];
+var raw = (sh.answers || {})[q.no];
+if (Object.prototype.toString.call(raw) === '[object Array]') arr = raw.slice();
+else if (raw != null && raw !== '') arr = String(raw).split('|');
+html += '<div class="gd-blanks">';
+for (var i = 0; i < (q.blanks || 1); i++) {
+html += '<input class="field gd-blank" data-blank="' + q.no + '" data-b="' + i + '" value="' + escapeHtml(arr[i] || '') + '" placeholder="第' + (i + 1) + '空" autocomplete="off">';
+}
+html += '</div>';
+}
+html += '</div>';
+});
+box.innerHTML = html || '<div class="gd-empty">这场考试还没有题目，点「编辑题目」添加。</div>';
+gdRenderSaveState(sh);
+}
+function gdRefreshLive(sh) {
+var ex = gdExam(); if (!ex) return;
+var g = gdGradeSheet(sh, ex);
+var scoreEl = byId('gdRevScore');
+if (scoreEl && GD.sheetName === sh.name) {
+scoreEl.innerHTML = '得分 <b>' + g.total + '</b> / ' + g.full + ' ' + (g.totalManual ? '<span class="gd-manual-badge">人工总分</span>' : '') + ' <span class="gd-badge ' + (sh.status === '已确认' ? 'ok' : 'rec') + '">' + escapeHtml(sh.status) + '</span>';
+var ti = byId('gdTotalScore');
+if (ti && document.activeElement !== ti) { ti.max = g.full; ti.value = g.totalManual ? g.total : ''; ti.placeholder = '自动 ' + g.autoTotal; }
+}
+g.detail.forEach(function (d) {
+var el = document.querySelector('#gdAnswers .gd-qres[data-res="' + d.no + '"]');
+if (!el) return;
+el.className = 'gd-qres ' + (d.ok ? 'ok' : (d.got > 0 ? 'half' : 'bad'));
+el.textContent = (GD.markOn ? ((d.ok ? '✓ ' : (d.got > 0 ? '△ ' : '✗ ')) + (d.got > 0 ? '+' + d.got : '0')) : (d.got > 0 ? ('+' + d.got) : '0')) + (d.manual ? ' ·人工' : '');
+var scoreInput = document.querySelector('#gdAnswers .gd-score-input[data-score="' + d.no + '"]');
+if (scoreInput && document.activeElement !== scoreInput) scoreInput.value = d.got;
+var qb = document.querySelector('#gdAnswers .gd-q[data-q="' + d.no + '"]');
+if (qb) qb.className = 'gd-q' + (GD.markOn ? (d.ok ? '' : (d.got > 0 ? ' gd-q-half' : ' gd-q-bad')) : '');
+var ne = document.querySelector('#gdAnswers .gd-qnote[data-note="' + d.no + '"]');
+if (ne) ne.textContent = (d.type === 'blank' && !d.ok && d.hit > 0) ? ('对 ' + d.hit + '/' + d.blanks + ' 空，错 ' + (d.blanks - d.hit) + ' 空') : '';
+});
+}
+function gdTouch(sh) {
+var ex = gdExam(); if (!ex) return;
+sh._rev = (sh._rev || 0) + 1;
+sh._saveError = false;
+var hasAns = gdHasSheetData(sh);
+sh.status = hasAns ? '已识别' : (sh.photos.length ? '待识别' : '未上传');
+gdRefreshLive(sh);
+gdRenderSaveState(sh);
+if (GD.saveTimer) clearTimeout(GD.saveTimer);
+GD.saveTimer = setTimeout(function () {
+GD.saveTimer = null;
+gdSaveSheet(sh, function (ok, message) {
+gdRenderStudents(); gdRenderStats(); gdRenderWrong(); gdRenderPoints(); gdRenderSyncGrade();
+if (message && (!ok || message.indexOf('失败') >= 0)) toast(message);
+});
+}, 700);
+}
+function gdSetTotalScore(val) {
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+var g = gdGradeSheet(sh, ex);
+if (val === '') { delete sh.totalOverride; gdTouch(sh); return; }
+var n = Number(val);
+if (!isFinite(n) || n < 0 || n > g.full) { toast('总分须在 0—' + g.full + ' 之间'); gdRenderReview(); return; }
+n = gdRound(n);
+if (Math.abs(n - g.autoTotal) < 0.001) delete sh.totalOverride; else sh.totalOverride = n;
+gdTouch(sh);
+}
+function gdResetTotalScore() {
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+delete sh.totalOverride;
+var input = byId('gdTotalScore'); if (input) input.value = '';
+gdTouch(sh);
+}
+function gdSetScore(no, val) {
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true), q = null;
+ex.qs.forEach(function (x) { if (x.no === no) q = x; });
+if (!q) return;
+var full = Number(q.score) || 0;
+var n = val === '' ? NaN : Number(val);
+if (val !== '' && (!isFinite(n) || n < 0 || n > full)) { toast('第 ' + no + ' 题得分须在 0—' + full + ' 之间'); gdRenderReview(); return; }
+var auto = gdGradeOne(q, (sh.answers || {})[no]).got;
+if (!sh.scoreOverrides) sh.scoreOverrides = {};
+if (val === '' || Math.abs(n - auto) < 0.001) {
+delete sh.scoreOverrides[no];
+} else {
+sh.scoreOverrides[no] = gdRound(n);
+}
+gdTouch(sh);
+gdRenderReview();
+}
+function gdResetScore(no) {
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+if (!sh.scoreOverrides || sh.scoreOverrides[no] == null) return;
+delete sh.scoreOverrides[no];
+gdTouch(sh);
+gdRenderReview();
+toast('第 ' + no + ' 题已恢复自动判分');
+}
+function gdRenderMarkBoard() {
+var el = byId('gdMarkBoard'); if (!el) return;
+var ex = gdExam();
+if (!ex || !ex.qs.length || !GD.markOn) { el.innerHTML = ''; return; }
+var rows = gdAllGrades(ex).slice().sort(function (a, b) { return b.total - a.total; });
+if (!rows.length) { el.innerHTML = ''; return; }
+var qs = ex.qs;
+var html = '<div class="gd-mk-title">全班卷面对错一览（✓ 全对 · △ 部分对 · ✗ 错；点格子跳到该生复核）</div>';
+html += '<div class="gd-mk-scroll"><table class="gd-mk-tbl"><thead><tr><th>姓名</th>';
+qs.forEach(function (q) { html += '<th>' + q.no + '</th>'; });
+html += '<th>得分</th><th>错题</th></tr></thead><tbody>';
+rows.forEach(function (r) {
+html += '<tr><td class="gd-mk-name">' + escapeHtml(r.name) + '</td>';
+qs.forEach(function (q, i) {
+var d = r.detail[i] || { ok: false, got: 0, full: q.score, ans: '' };
+var cls = d.ok ? 'ok' : (d.got > 0 ? 'half' : 'bad');
+var sym = d.ok ? '✓' : (d.got > 0 ? '△' : '✗');
+var tip = '第' + q.no + '题 得' + d.got + '/' + d.full + '；学生答：' + (d.ans || '未答') + '；标准答案：' + gdAnswerShow(q);
+html += '<td><button type="button" class="gd-mk-cell ' + cls + '" data-mk-name="' + escapeHtml(r.name) + '" data-mk-no="' + q.no + '" title="' + escapeHtml(tip) + '">' + sym + '</button></td>';
+});
+html += '<td class="gd-mk-score">' + r.total + '</td><td class="gd-mk-wrong">' + r.wrong + '</td></tr>';
+});
+html += '</tbody></table></div>';
+el.innerHTML = html;
+}
+function gdSetMark(on) {
+GD.markOn = !!on;
+try { localStorage.setItem('wb_p7_gd_mark', GD.markOn ? '1' : '0'); } catch (e) {}
+var cb = byId('gdMarkToggle'); if (cb) cb.checked = GD.markOn;
+gdRenderStats(); gdRenderReview();
+}
+function gdRenderStats() {
+gdRenderMarkBoard();
+var ex = gdExam();
+var stats = byId('gdStats'), body = byId('gdScoreBody'), qstat = byId('gdQStat'), sub = byId('gdStatSub');
+if (!stats || !body || !qstat) return;
+if (!ex) {
+stats.innerHTML = ''; body.innerHTML = '<tr><td colspan="7" class="gd-td-empty">还没有考试</td></tr>';
+qstat.innerHTML = ''; if (sub) sub.textContent = '—'; return;
+}
+var rows = gdAllGrades(ex);
+if (sub) sub.textContent = rows.length ? ('已作答 ' + rows.length + ' / ' + gdStudentsOf(ex).length + ' 人') : '还没有作答';
+var full = gdExamFull(ex);
+var avg = 0, max = 0, pass = 0, exc = 0;
+rows.forEach(function (r) {
+avg += r.total;
+if (r.total > max) max = r.total;
+if (full && r.total >= full * 0.6 - 1e-9) pass++;
+if (full && r.total >= full * 0.85 - 1e-9) exc++;
+});
+avg = rows.length ? gdRound(avg / rows.length) : 0;
+var passRate = rows.length ? Math.round(pass / rows.length * 100) : 0;
+var excRate = rows.length ? Math.round(exc / rows.length * 100) : 0;
+stats.innerHTML =
+'<div class="stat"><div class="stat-k">参考人数</div><div class="stat-v">' + rows.length + '<span>人</span></div></div>' +
+'<div class="stat"><div class="stat-k">平均分</div><div class="stat-v">' + avg + '<span>分</span></div></div>' +
+'<div class="stat"><div class="stat-k">最高分</div><div class="stat-v">' + max + '<span>分</span></div></div>' +
+'<div class="stat"><div class="stat-k">及格率 / 优秀率</div><div class="stat-v">' + passRate + '<span>% / ' + excRate + '%</span></div></div>';
+var sorted = rows.slice().sort(function (a, b) { return b.total - a.total; });
+var html = '', last = null, rank = 0;
+sorted.forEach(function (r, i) {
+if (last === null || r.total !== last) { rank = i + 1; last = r.total; }
+var rate = r.full ? Math.round(r.total / r.full * 100) : 0;
+var stCls = r.sh.status === '已确认' ? 'ok' : 'rec';
+var wrongNos = [];
+r.detail.forEach(function (d, di) { if (!d.ok && ex.qs[di]) wrongNos.push(ex.qs[di].no); });
+var wrongTxt = r.wrong ? (r.wrong + '题' + (GD.markOn ? '：' + wrongNos.join('、') : '')) : '全对';
+html += '<tr><td>' + rank + '</td><td>' + escapeHtml(r.name) + '</td>' +
+'<td><b>' + r.total + '</b> / ' + r.full + '</td>' +
+'<td>' + rate + '%</td><td class="' + (r.wrong ? 'gd-wrong-nos' : 'gd-all-right') + '">' + escapeHtml(wrongTxt) + '</td>' +
+'<td><span class="gd-badge ' + stCls + '">' + escapeHtml(r.sh.status) + '</span></td>' +
+'<td><button type="button" class="kb-mini pri" data-goto="' + escapeHtml(r.name) + '">复核</button></td></tr>';
+});
+body.innerHTML = html || '<tr><td colspan="7" class="gd-td-empty">还没有学生作答。上传照片识别或手动录入后会出现在这里。</td></tr>';
+if (!rows.length || !ex.qs.length) { qstat.innerHTML = ''; return; }
+var qhtml = '<div class="gd-qstat-title">每题正确率（按已作答 ' + rows.length + ' 人统计）</div>';
+ex.qs.forEach(function (q, qi) {
+var ok = 0;
+rows.forEach(function (r) { if (r.detail[qi] && r.detail[qi].ok) ok++; });
+var pct = Math.round(ok / rows.length * 100);
+qhtml += '<div class="gd-qstat-row"><span class="gd-qstat-no">' + q.no + '</span>' +
+'<span class="gd-qstat-type">' + (q.type === 'choice' ? '选择' : '填空') + '</span>' +
+'<div class="gd-qbar"><i class="' + (pct >= 85 ? 'good' : pct >= 60 ? 'mid' : 'low') + '" style="width:' + pct + '%"></i></div>' +
+'<span class="gd-qstat-num">' + pct + '%（错 ' + (rows.length - ok) + ' 人）</span>' +
+(q.tag ? '<span class="gd-qstat-tag">' + escapeHtml(q.tag) + '</span>' : '') + '</div>';
+});
+qstat.innerHTML = qhtml;
+}
+function gdRenderWrong() {
+var ex = gdExam();
+var sel = byId('gdWrongWho'), body = byId('gdWrongBody'), sub = byId('gdWrongSub');
+if (!sel || !body) return;
+if (!ex) { sel.innerHTML = ''; body.innerHTML = '<div class="gd-empty">还没有考试</div>'; if (sub) sub.textContent = '—'; return; }
+var rows = gdAllGrades(ex);
+var names = gdStudentsOf(ex);
+var opts = '<option value="__all">全班汇总（错题排行）</option>' + names.map(function (n) {
+var wl = gdWrongListFor(n);
+var cnt = wl ? wl.length : 0;
+return '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + (wl ? '（错 ' + cnt + ' 题）' : '（未作答）') + '</option>';
+}).join('');
+sel.innerHTML = opts;
+if (!GD.wrongWho || (GD.wrongWho !== '__all' && names.indexOf(GD.wrongWho) === -1)) GD.wrongWho = '__all';
+sel.value = GD.wrongWho;
+if (!rows.length) { body.innerHTML = '<div class="gd-empty">还没有学生作答，暂时没有错题。</div>'; if (sub) sub.textContent = '暂无'; return; }
+if (GD.wrongWho === '__all') {
+if (sub) sub.textContent = '全班错题排行';
+var list = ex.qs.map(function (q, i) {
+var wn = [], okCount = 0;
+rows.forEach(function (r) {
+var d = r.detail[i];
+if (d && d.ok) okCount++;
+else if (d) wn.push(r.name);
+});
+return { q: q, wrong: wn };
+}).filter(function (x) { return x.wrong.length; }).sort(function (a, b) { return b.wrong.length - a.wrong.length || a.q.no - b.q.no; });
+if (!list.length) { body.innerHTML = '<div class="gd-empty">全班全对，没有错题。</div>'; return; }
+var html = '<div class="table-wrap"><table class="tbl"><thead><tr><th>题号</th><th>题型</th><th>正确答案</th><th>错误人数</th><th>错误率</th><th>错的学生</th><th>知识点</th></tr></thead><tbody>';
+list.forEach(function (x) {
+var rate = Math.round(x.wrong.length / rows.length * 100);
+html += '<tr><td>' + x.q.no + '</td><td>' + (x.q.type === 'choice' ? '选择' : '填空') + '</td>' +
+'<td>' + escapeHtml(gdAnswerShow(x.q)) + '</td>' +
+'<td><b>' + x.wrong.length + '</b> / ' + rows.length + '</td><td>' + rate + '%</td>' +
+'<td class="gd-wrong-names">' + escapeHtml(x.wrong.join('、')) + '</td>' +
+'<td>' + escapeHtml(x.q.tag || '—') + '</td></tr>';
+});
+html += '</tbody></table></div>';
+body.innerHTML = html;
+} else {
+var wl = gdWrongListFor(GD.wrongWho);
+if (!wl) { body.innerHTML = '<div class="gd-empty">' + escapeHtml(GD.wrongWho) + ' 还没有作答。</div>'; if (sub) sub.textContent = '未作答'; return; }
+if (sub) sub.textContent = GD.wrongWho + ' · 错 ' + wl.length + ' 题';
+if (!wl.length) { body.innerHTML = '<div class="gd-empty">全对，没有错题。</div>'; return; }
+var h2 = '<div class="table-wrap"><table class="tbl"><thead><tr><th>题号</th><th>题型</th><th>我的答案</th><th>正确答案</th><th>得分</th><th>知识点</th></tr></thead><tbody>';
+wl.forEach(function (w) {
+h2 += '<tr><td>' + w.no + '</td><td>' + (w.type === 'choice' ? '选择' : '填空') + '</td>' +
+'<td class="gd-wrong-mine">' + escapeHtml(w.mine || '未答') + '</td>' +
+'<td class="gd-wrong-right">' + escapeHtml(gdAnswerShow(w.q)) + '</td>' +
+'<td>' + w.got + ' / ' + w.full + '</td>' +
+'<td>' + escapeHtml(w.tag || '—') + '</td></tr>';
+});
+h2 += '</tbody></table></div>';
+body.innerHTML = h2;
+}
+}
+function gdRenderPoints() {
+var ex = gdExam();
+var sel = byId('gdRatio'), btn = byId('gdCountBtn'), sub = byId('gdPointSub');
+if (!sel || !btn) return;
+if (!ex) { sel.selectedIndex = 2; btn.textContent = '按 1/3 计入总积分'; if (sub) sub.textContent = '—'; return; }
+var ri = 2;
+for (var i = 0; i < GD_RATIOS.length; i++) if (Math.abs(GD_RATIOS[i].v - (ex.ratio || 1 / 3)) < 1e-6) ri = i;
+sel.selectedIndex = ri;
+btn.textContent = '按 ' + gdRatioLabel(ex.ratio) + ' 计入总积分';
+var rows = gdAllGrades(ex);
+var done = rows.filter(function (r) { return r.sh.counted; }).length;
+if (sub) sub.textContent = rows.length ? ('已作答 ' + rows.length + ' 人 · 已计入 ' + done + ' 人') : '还没有作答';
+}
+function gdSyncedCount(ex, rows) {
+var map = {};
+state.recs.forEach(function (rc) {
+if ((rc[G_SUB] || '') !== ex.subject) return;
+if ((rc[G_ITEM] || '') !== ex.name) return;
+if (fmtDay(rc[G_DATE]) !== ex.date) return;
+map[String(rc[G_STU] || '').trim()] = 1;
+});
+var n = 0;
+rows.forEach(function (r) { if (map[r.name]) n++; });
+return n;
+}
+function gdRenderSyncGrade() {
+var btn = byId('gdSyncGrade'), sub = byId('gdSyncGradeSub');
+if (!btn || !sub) return;
+var ex = gdExam();
+if (!ex) { btn.textContent = '同步到成绩列表'; sub.textContent = '—'; return; }
+var rows = gdAllGrades(ex);
+var n = rows.length ? gdSyncedCount(ex, rows) : 0;
+btn.textContent = (rows.length && n >= rows.length) ? '重新同步到成绩列表' : '同步到成绩列表';
+if (!rows.length) sub.textContent = '还没有学生作答';
+else if (n >= rows.length) sub.textContent = '已同步 ' + n + ' 人（成绩列表 · ' + ex.subject + '）';
+else if (n) sub.textContent = '已同步 ' + n + '/' + rows.length + ' 人';
+else sub.textContent = '未同步（成绩列表 · ' + ex.subject + '）';
+}
+function gdRenderAll() {
+var mk = byId('gdMarkToggle'); if (mk) mk.checked = GD.markOn;
+gdRenderSync();
+gdRenderExamBar();
+gdRenderStudents();
+gdRenderClassScans();
+gdRenderReview();
+gdRenderStats();
+gdRenderWrong();
+gdRenderPoints();
+gdRenderSyncGrade();
+}
+
+/* ---------- 操作 ---------- */
+function gdPickChoice(no, letter) {
+var ex = gdExam(); if (!ex) return;
+if (!GD.sheetName) { toast('先点一个学生'); return; }
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+var q = null;
+ex.qs.forEach(function (x) { if (x.no === no) q = x; });
+if (!q) return;
+var cur = gdChoice(sh.answers[no] || '');
+var multi = gdChoice(q.answer).length > 1;
+if (multi) {
+if (cur.indexOf(letter) >= 0) cur = cur.replace(letter, '');
+else cur = (cur + letter).split('').sort().join('');
+} else {
+cur = (cur === letter) ? '' : letter;
+}
+if (cur) sh.answers[no] = cur; else delete sh.answers[no];
+var wrap = document.querySelector('#gdAnswers .gd-q[data-q="' + no + '"]');
+if (wrap) {
+var btns = wrap.querySelectorAll('.gd-pick');
+for (var i = 0; i < btns.length; i++) btns[i].className = 'gd-pick' + (cur.indexOf(btns[i].getAttribute('data-v')) >= 0 ? ' on' : '');
+}
+gdTouch(sh);
+}
+function gdSetBlank(no, i, val) {
+var ex = gdExam(); if (!ex) return;
+if (!GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+var q = null;
+ex.qs.forEach(function (x) { if (x.no === no) q = x; });
+if (!q) return;
+var arr = [];
+var raw = sh.answers[no];
+if (Object.prototype.toString.call(raw) === '[object Array]') arr = raw.slice();
+else if (raw != null && raw !== '') arr = String(raw).split('|');
+while (arr.length < (q.blanks || 1)) arr.push('');
+arr[i] = val;
+var empty = arr.every(function (x) { return !String(x || '').trim(); });
+if (empty) delete sh.answers[no]; else sh.answers[no] = arr;
+gdTouch(sh);
+}
+function gdSaveNow() {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!GD.sheetName) { toast('先点一个学生'); return; }
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+if (GD.saveTimer) { clearTimeout(GD.saveTimer); GD.saveTimer = null; }
+var saveName = GD.sheetName;
+if (!gdHasSheetData(sh) && !sh.photos.length) { toast('还没有作答、人工分数或照片'); return; }
+var btn = byId('gdSaveSheet');
+if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+gdSaveSheet(sh, function (ok, message) {
+if (btn) { btn.disabled = false; btn.textContent = '保存这份'; }
+var g = gdGradeSheet(sh, ex);
+if (ok) toast(saveName + ' 已保存 · ' + g.total + '分' + (message ? ' · ' + message : ''));
+gdRenderAll();
+});
+}
+function gdConfirmSheet() {
+var ex = gdExam(); if (!ex) return;
+if (!GD.sheetName) { toast('先点一个学生'); return; }
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+if (!gdHasSheetData(sh)) { toast('还没有作答或人工分数，先点选、填写或改分'); return; }
+sh.status = '已确认';
+sh._rev = (sh._rev || 0) + 1;
+if (GD.saveTimer) { clearTimeout(GD.saveTimer); GD.saveTimer = null; }
+gdSaveSheet(sh, function (ok) {
+if (ok) toast(GD.sheetName + ' 已确认无误');
+gdRenderAll();
+});
+}
+function gdClearSheet() {
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+if (!gdHasSheetData(sh)) { toast('已经是空的了'); return; }
+if (!window.confirm('清空 ' + GD.sheetName + ' 的作答和人工分数？（照片保留）')) return;
+sh.answers = {};
+sh.scoreOverrides = {};
+delete sh.totalOverride;
+sh.status = sh.photos.length ? '待识别' : '未上传';
+sh._rev = (sh._rev || 0) + 1;
+if (GD.saveTimer) { clearTimeout(GD.saveTimer); GD.saveTimer = null; }
+gdSaveSheet(sh, function () { gdRenderAll(); });
+}
+function gdCompressImage(file, cb, max) {
+var fr = new FileReader();
+fr.onload = function () {
+var im = new Image();
+im.onload = function () {
+var cap = max || 1800;
+var sc = Math.min(1, cap / im.width, cap / im.height);
+var w = Math.max(1, Math.round(im.width * sc)), h = Math.max(1, Math.round(im.height * sc));
+var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+var cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, w, h); cx.drawImage(im, 0, 0, w, h);
+var name = String(file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg';
+if (cv.toBlob) cv.toBlob(function (blob) { cb(blob ? new File([blob], name, { type: 'image/jpeg' }) : file); }, 'image/jpeg', 0.82);
+else cb(file);
+};
+im.onerror = function () { cb(file); };
+im.src = String(fr.result);
+};
+fr.onerror = function () { cb(file); };
+fr.readAsDataURL(file);
+}
+function gdUploadFiles(fileList) {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.recId) { toast('考试还没保存，请先保存'); return; }
+if (!GD.sheetName) { toast('先点一个学生'); return; }
+if (!db) { toast('本机存储异常，请检查浏览器存储'); return; }
+if (GD.uploading) { toast('正在上传，请稍候'); return; }
+var files = Array.prototype.slice.call(fileList || []);
+if (!files.length) return;
+var sh = gdSheetOf(ex.id, GD.sheetName, true);
+GD.uploading = true;
+var btn = byId('gdUpBtn');
+if (btn) { btn.disabled = true; btn.textContent = '上传中 0/' + files.length; }
+var idx = 0;
+function finish() {
+GD.uploading = false;
+if (btn) { btn.disabled = false; btn.textContent = '拍照 / 上传答卷'; }
+}
+function next() {
+if (idx >= files.length) {
+if (sh.photos.length && !Object.keys(sh.answers || {}).length) sh.status = '待识别';
+gdSaveSheet(sh, function (ok) {
+finish();
+if (ok) toast(GD.sheetName + ' 的答卷已上传，点「复制识别指令」让小台识别');
+gdRenderAll();
+});
+return;
+}
+var f = files[idx++];
+var isImg = /^image\//i.test(f.type || '') || /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i.test(f.name || '');
+if (!gdScanOk(f)) { toast('目前支持图片或 PDF 文件：' + String(f.name || '该文件')); next(); return; }
+if (f.size > 25 * 1024 * 1024) { toast('单张照片请控制在 25MB 以内'); next(); return; }
+if (btn) btn.textContent = '上传中 ' + idx + '/' + files.length;
+var go = function (file) {
+db.uploadFile({ nodeId: DB_SHEET, file: file }).then(function (item) {
+sh.photos.push({
+name: String(item.name || file.name || '答卷'),
+attachmentId: String(item.attachmentId || ''),
+type: String(item.fileType || file.type || ''),
+size: Number(item.fileSize || file.size) || 0
+});
+next();
+}).catch(function (err) {
+console.error('[gd] 答卷上传失败', err);
+toast('照片上传失败，请检查浏览器存储');
+finish();
+});
+};
+if (isImg) gdCompressImage(f, go); else go(f);
+}
+next();
+}
+function gdCopyPaperPrompt(ex) {
+if (!ex) return;
+if (!ex.recId) { toast('考试还没保存，先保存'); return; }
+var kinds = [];
+var pn = ex.scans && ex.scans.paper ? ex.scans.paper.length : 0;
+var an = ex.scans && ex.scans.answer ? ex.scans.answer.length : 0;
+if (pn) kinds.push('试卷扫描件 ' + pn + ' 份');
+if (an) kinds.push('答案扫描件 ' + an + ' 份');
+var txt = '请帮我识别「' + ex.name + '」的试卷扫描件，生成题目和答案（自动改卷，考试ID：' + ex.recId + '）。\n' +
+'1. 读取本机「教师工作台·自动改卷考试」表里这条考试记录的' + (kinds.length ? kinds.join('、') : '扫描件附件') + '；\n' +
+'2. 从试卷扫描件识别每道题的题号、题型（选择 / 填空）、题干和分值（如「每空2分」「每题2分」），从答案扫描件识别对应答案（填空题多个空用 | 分隔，同一空多个可接受答案用 / 分隔）；\n' +
+'3. 把题目和评分标准一起写入该记录的「配置」字段，格式：{"qs":[{"no":1,"type":"choice","answer":"A","score":2,"tag":"","accept":"A","note":""},{"no":21,"type":"blank","answer":"上皮组织|器官|分化|线粒体|结缔组织","blanks":5,"perBlank":2,"score":10,"subs":[2,1,1,1],"tag":"","accept":"上皮组织|器官|分化|线粒体|结缔组织","note":"每空2分，必须写对才得分"}],"rules":["选择题：只认最终清晰字母……","填空题：按空给分……"],"rubricAt":"' + todayStr() + '","ratio":0.333333333333}；\n' +
+'   accept 是该题各空的可接受表述（按空用 | 分隔，同一空多种正确写法用 / 分隔，如 "细胞分裂/分裂生殖/细胞分裂生殖"）；subs 是该题各小题的空数数组，按 (1)(2)(3)… 顺序，每项为该小题的空数（如 21 题 (1) 有 2 空、(2)(3)(4) 各 1 空，写作 [2,1,1,1]，答题卡据此按小题分排横线；缺省则每空一行）；note 是该题评分说明（每空分值、必须写对的关键字、常见错误写法、是否标号与名称分开计分）；rules 是全卷通用评分细则数组；\n' +
+'4. 识别完成后告诉我，我刷新工作台就能看到题目、答题卡和评分标准。';
+aiCopyText(txt, '已复制试卷识别指令，粘贴发给小台即可');
+}
+function gdRenderClassScans() {
+var box = byId('gdClassList'); if (!box) return;
+var ex = gdExam();
+var list = ex && ex.scans && ex.scans.sheets ? ex.scans.sheets : [];
+if (!list.length) { box.innerHTML = ''; return; }
+box.innerHTML = '<div class="gd-scan-list">' + list.map(function (a, i) {
+return '<div class="gd-scan-item"><span>' + escapeHtml(a.name || '答卷扫描件') + '</span><em>' + escapeHtml(gdScanSize(a.size) || '已上传') + '</em>' +
+'<button type="button" data-class-del="' + i + '" title="移除">×</button></div>';
+}).join('') + '</div><p class="gd-scan-tip">已上传全班答卷扫描件 ' + list.length + ' 份（本机已保存）。点「复制答卷识别指令」发给小台，小台会按每页姓名自动对应到学生并回填答案。</p>';
+}
+function gdUploadClassFiles(fileList) {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.recId) { toast('考试还没保存，请先保存'); return; }
+if (!db) { toast('本机存储异常，请检查浏览器存储'); return; }
+if (GD.classUploading) { toast('正在上传，请稍候'); return; }
+var files = Array.prototype.slice.call(fileList || []);
+if (!files.length) return;
+if (!ex.scans) ex.scans = { paper: [], answer: [], sheets: [] };
+if (!ex.scans.sheets) ex.scans.sheets = [];
+GD.classUploading = true;
+var btn = byId('gdClassPick');
+if (btn) { btn.disabled = true; btn.textContent = '上传中 0/' + files.length; }
+var idx = 0, added = 0;
+function finish() {
+GD.classUploading = false;
+if (btn) { btn.disabled = false; btn.textContent = '+ 上传全班答卷（合并文件）'; }
+}
+function next() {
+if (idx >= files.length) {
+if (!added) { finish(); return; }
+gdSaveExamCloud(ex, function (ok) {
+finish();
+if (ok) { toast('全班答卷扫描件已上传，点「复制答卷识别指令」让小台识别'); gdRenderAll(); }
+else { gdRenderClassScans(); }
+});
+return;
+}
+var f = files[idx++];
+var isImg = /^image\//i.test(f.type || '') || /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i.test(f.name || '');
+if (!gdScanOk(f)) { toast('目前支持图片或 PDF 文件：' + String(f.name || '该文件')); next(); return; }
+if (f.size > 40 * 1024 * 1024) { toast('单个文件请控制在 40MB 以内'); next(); return; }
+if (btn) btn.textContent = '上传中 ' + idx + '/' + files.length;
+var go = function (file) {
+db.uploadFile({ nodeId: DB_EXAM, file: file }).then(function (item) {
+ex.scans.sheets.push({
+name: String(item.name || file.name || '答卷扫描件'),
+attachmentId: String(item.attachmentId || ''),
+type: String(item.fileType || file.type || ''),
+size: Number(item.fileSize || file.size) || 0
+});
+added++;
+next();
+}).catch(function (err) {
+console.error('[gd] 全班答卷上传失败', err);
+toast('上传失败，请检查浏览器存储');
+finish();
+});
+};
+if (isImg) gdCompressImage(f, go, 2400); else go(f);
+}
+next();
+}
+function gdCopyClassSheetPrompt(ex) {
+var names = gdStudentsOf(ex);
+var n = ex.scans && ex.scans.sheets ? ex.scans.sheets.length : 0;
+var txt = '请帮我识别「' + ex.name + '」的全班答卷（自动改卷，考试ID：' + ex.recId + '）。\n' +
+'1. 读取本机「教师工作台·自动改卷考试」表里这条考试记录的「答卷扫描件」（' + n + ' 份，全班答卷合并扫描，多页）；\n' +
+'2. 逐页查看，先按卷面姓名识别每份答卷属于谁，并对应到本年级学生名单：' + (names.length ? names.join('、') : '（本年级暂无名单）') + '（姓名可能连笔或写错字，按最接近的名单姓名匹配）；\n' +
+'3. 按题号识别每个学生的选择题答案和填空题答案（选择题如 B，多选题如 AB；填空题多个空用 | 分隔，看不清的留空；题目要求「[ ]填字母、横线填名称」的空如「g 叶绿体」，要把 [ ] 里手写的字母和名称一起识别，写成「字母 名称」，不能只写名称）；\n' +
+'4. 在本机「教师工作台·自动改卷作答」表里按「考试ID + 姓名」找到或新建该学生的记录，把答案 JSON 写入「答案」字段（格式如 {"1":"B","21":"细胞膜|细胞质"}），并把「识别状态」改为「已识别」；\n' +
+'5. 识别不出姓名、或名单里找不到对应学生的页面，先不要乱填，识别完成后告诉我哪几页没对上。\n' +
+'识别完成后告诉我，我在工作台复核。';
+aiCopyText(txt, '已复制全班答卷识别指令，粘贴发给小台即可');
+}
+function gdCopyPrompt() {
+var ex = gdExam();
+if (!ex) { toast('先新建一场考试'); return; }
+if (!ex.qs.length && ex.scans && ((ex.scans.paper && ex.scans.paper.length) || (ex.scans.answer && ex.scans.answer.length))) { gdCopyPaperPrompt(ex); return; }
+if (!ex.recId) { toast('考试还没保存，先保存'); return; }
+if (ex.scans && ex.scans.sheets && ex.scans.sheets.length) { gdCopyClassSheetPrompt(ex); return; }
+var pending = gdStudentsOf(ex).filter(function (n) {
+var sh = gdSheetOf(ex.id, n, false);
+return sh && sh.photos.length && sh.status !== '已确认';
+});
+var txt = '请帮我识别「' + ex.name + '」的答卷（自动改卷，考试ID：' + ex.recId + '）。\n' +
+'1. 读取本机「教师工作台·自动改卷作答」表里该考试的答卷照片' + (pending.length ? '（待识别：' + pending.join('、') + '）' : '') + '；\n' +
+'2. 逐份查看照片，按题号识别每个学生的选择题答案和填空题答案（选择题如 B，多选题如 AB；填空题多个空用 | 分隔，看不清的留空；题目要求「[ ]填字母、横线填名称」的空如「g 叶绿体」，要把 [ ] 里手写的字母和名称一起识别，写成「字母 名称」，不能只写名称）；\n' +
+'3. 把每人的答案 JSON 写回对应记录的「答案」字段（格式如 {"1":"B","21":"细胞膜|细胞质"}），并把「识别状态」改为「已识别」。\n' +
+'识别完成后告诉我，我在工作台复核。';
+aiCopyText(txt, '已复制识别指令，粘贴发给小台即可');
+}
+/* ---------- 答题卡模板 & 评分标准与细则 ---------- */
+var GD_DEFAULT_RULES = [
+'选择题：只认答题卡（卷）最终清晰可辨的字母；多选题全对才得分，少选、多选、错选均不得分；涂改后无法辨认或未作答按 0 分。',
+'填空题：按空给分，每空须与「标准答案」或「可接受表述」完全一致才得该空分；有错别字、多字、漏字、概念错误，该空不得分。',
+'字迹模糊、涂改覆盖无法辨认的，一律按 0 分；写在答题区外或题干旁、无法确定指向的，按 0 分。',
+'带「[ ]」的标号空与名称空不分开计分：字母标号与名称须同时写对，该空才得分；漏写标号或标号写错、只写名称的，该空不得分；两者分属不同空时才分开计分。',
+'同一空有多个正确写法时，按「可接受表述」逐条比对；未列入的可接受表述须经复核确认后才能给分，并回写本细则。',
+'全卷按本细则逐空判分；人工改判须与本细则一致并留痕，不得按印象补分或扣分。'
+];
+function gdAltText(q, i) {
+var parts = String(q.accept || '').split('|');
+var a = parts.length > i ? String(parts[i] || '').trim() : '';
+if (!a) return '';
+return a.split('/').map(function (x) { return x.trim(); }).filter(function (x) { return x; }).join(' / ');
+}
+function gdRubricData(ex) {
+var rules = (ex.rules && ex.rules.length) ? ex.rules.slice() : GD_DEFAULT_RULES.slice();
+var items = (ex.qs || []).map(function (q) {
+var blanks = q.type === 'choice' ? 1 : (q.blanks || String(q.answer || '').split('|').length || 1);
+var ansParts = q.type === 'choice' ? [String(q.answer || '')] : String(q.answer || '').split('|');
+var perList = Object.prototype.toString.call(q.perBlanks) === '[object Array]' ? q.perBlanks : null;
+var cols = [];
+for (var i = 0; i < blanks; i++) {
+var per = perList && perList.length === blanks ? perList[i] : (Number(q.perBlank) || (Number(q.score) || 0) / blanks);
+cols.push({ i: i + 1, ans: String(ansParts[i] || '').replace(/\//g, ' / '), per: gdRound(per), alts: gdAltText(q, i) });
+}
+return { no: q.no, type: q.type, score: Number(q.score) || 0, blanks: blanks, cols: cols, tag: q.tag || '', note: q.note || '' };
+});
+return { rules: rules, items: items, at: ex.rubricAt || todayStr(), full: gdExamFull(ex) };
+}
+function gdRubricHTML(ex) {
+var d = gdRubricData(ex);
+var sm = gdExamSummary(ex);
+var html = '<div class="paper"><h1>' + escapeHtml(ex.name) + ' · 评分标准与细则</h1>' +
+'<p class="p-sub">' + escapeHtml(ex.grade + ' ' + ex.subject + ' · ' + ex.date) + ' · 满分 ' + d.full + ' 分 · 选择题 ' + sm.ch + ' 题 ' + sm.chs + ' 分 / 填空题 ' + sm.bl + ' 题 ' + sm.bls + ' 分（' + sm.blanks + ' 空）</p>';
+html += '<h2>一、通用评分细则</h2><ol class="rules">' + d.rules.map(function (r) { return '<li>' + escapeHtml(r) + '</li>'; }).join('') + '</ol>';
+html += '<h2>二、逐题评分标准</h2><table class="rub"><thead><tr><th>题号</th><th>题型</th><th>分值</th><th>标准答案 / 逐空分值</th><th>可接受表述</th><th>评分说明 / 知识点</th></tr></thead><tbody>';
+d.items.forEach(function (it) {
+var ansCell, altCell;
+if (it.type === 'choice') {
+ansCell = escapeHtml(it.cols[0].ans);
+altCell = it.cols[0].alts ? escapeHtml(it.cols[0].alts) : '—';
+} else {
+ansCell = it.cols.map(function (c) { return '第' + c.i + '空（' + c.per + '分）：' + escapeHtml(c.ans || '—'); }).join('<br>');
+altCell = it.cols.map(function (c) { return c.alts ? ('第' + c.i + '空：' + escapeHtml(c.alts)) : ('第' + c.i + '空：同上'); }).join('<br>');
+}
+var note = (it.note ? escapeHtml(it.note) : '') + (it.tag ? ((it.note ? ' ' : '') + '【' + escapeHtml(it.tag) + '】') : '');
+html += '<tr><td>' + it.no + '</td><td>' + (it.type === 'choice' ? '选择' : '填空') + '</td><td>' + it.score + '</td><td>' + ansCell + '</td><td>' + altCell + '</td><td>' + (note || '—') + '</td></tr>';
+});
+html += '</tbody></table>';
+html += '<p class="p-note">生成日期：' + escapeHtml(d.at) + '。自动改卷按本细则判分：填空题按空比对「标准答案」与「可接受表述」，选择题按最终清晰字母比对；需要补充同义表述时，点下方「复制评分标准修订指令」发给小台修订后再重新生成。</p></div>';
+return html;
+}
+/* 填空题的小题分组：q.subs 为各小题空数数组（如 21 题 (1) 2 空、(2)(3)(4) 各 1 空 → [2,1,1,1]）；
+缺省或合计与空数不符时，回落到每空一行（每空视为一小题） */
+function gdSubsOf(q, blanks) {
+var s = q && q.subs;
+if (typeof s === 'string') {
+try { s = JSON.parse(s); } catch (e1) { s = s.split(/[|,，、\s]+/); }
+}
+if (Object.prototype.toString.call(s) === '[object Array]') {
+var arr = [], sum = 0, ok = true;
+for (var i = 0; i < s.length; i++) {
+var n = Math.floor(Number(s[i]));
+if (!(n > 0)) { ok = false; break; }
+arr.push(n); sum += n;
+}
+if (ok && arr.length && sum === blanks) return arr;
+}
+var out = [];
+for (var k = 0; k < blanks; k++) out.push(1);
+return out;
+}
+function gdAnswerSheetHTML(ex) {
+var qs = (ex.qs || []).slice().sort(function (a, b) { return a.no - b.no; });
+var full = gdExamFull(ex);
+var ch = qs.filter(function (q) { return q.type === 'choice'; });
+var bl = qs.filter(function (q) { return q.type !== 'choice'; });
+var html = '<div class="paper"><h1>' + escapeHtml(ex.name) + ' · 答题卡</h1>' +
+'<p class="p-sub">' + escapeHtml(ex.grade + ' ' + ex.subject + ' · ' + ex.date) + ' · 满分 ' + full + ' 分 · 共 ' + qs.length + ' 题</p>' +
+'<div class="p-info"><span>班级：____________</span><span>姓名：____________</span><span>考号：____________</span><span>得分：________</span></div>';
+if (ch.length) {
+var chScore = ch.reduce(function (a, q) { return a + (Number(q.score) || 0); }, 0);
+html += '<h2>一、选择题（共 ' + ch.length + ' 题，' + gdRound(chScore) + ' 分；把所选字母写进每题后面的方框，每题只填一个）</h2><div class="p-choice-grid">';
+ch.forEach(function (q) {
+html += '<div class="p-cq"><b>' + q.no + '</b><span class="p-blank"></span><i>A/B/C/D</i></div>';
+});
+html += '</div>';
+}
+if (bl.length) {
+var blScore = bl.reduce(function (a, q) { return a + (Number(q.score) || 0); }, 0);
+html += '<h2>二、非选择题（共 ' + bl.length + ' 题，' + gdRound(blScore) + ' 分；按空在横线上作答，字迹工整）</h2>';
+bl.forEach(function (q) {
+var blanks = q.blanks || String(q.answer || '').split('|').length || 1;
+var perList = Object.prototype.toString.call(q.perBlanks) === '[object Array]' ? q.perBlanks : null;
+var equalPer = !(perList && perList.length === blanks);
+var perEach = equalPer ? (Number(q.perBlank) || (Number(q.score) || 0) / blanks) : 0;
+var subHead = (Number(q.score) || 0) + '分，共 ' + blanks + ' 空' + (equalPer && perEach ? '，每空 ' + gdRound(perEach) + ' 分' : '');
+var rows = '';
+gdSubsOf(q, blanks).forEach(function (n, si) {
+var lines = '';
+for (var j = 0; j < n; j++) lines += '<span></span>';
+rows += '<div class="p-sub2"><em>（' + (si + 1) + '）</em><div class="p-sub-lines">' + lines + '</div></div>';
+});
+html += '<div class="p-fill"><div class="p-fill-h">' + q.no + '．（' + subHead + '）' +
+(q.tag ? ' <span style="font-weight:400;color:#64748b;font-size:11.5px">[' + escapeHtml(q.tag) + ']</span>' : '') + '</div>' + rows + '</div>';
+});
+}
+html += '<p class="p-note">作答要求：选择题在每题后面的方框中填写所选字母；非选择题按空在横线上书写，写清标号与名称；保持卷面整洁，涂改处须清晰可辨，字迹模糊无法辨认的按 0 分处理。</p></div>';
+return html;
+}
+function gdStripHtml(h) {
+var d = document.createElement('div'); d.innerHTML = h;
+return (d.innerText || d.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+function gdOpenSheetModal(kind, title, html, text) {
+GD.sheetModal = { kind: kind, html: html, text: text || '' };
+txt(byId('gdSheetModalTitle'), title);
+byId('gdSheetBody').innerHTML = html;
+var pb = byId('gdSheetPrompt'); if (pb) pb.style.display = kind === 'rubric' ? '' : 'none';
+byId('gdSheetModal').classList.add('on');
+var body = byId('gdSheetBody'); if (body) body.scrollTop = 0;
+}
+function gdCloseSheetModal() { var m = byId('gdSheetModal'); if (m) m.classList.remove('on'); }
+function gdMakeAnswerSheet() {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.qs.length) { toast('这场考试还没有识别出题目，先点「复制识别指令」识别题目，再生成答题卡'); return; }
+var html = gdAnswerSheetHTML(ex);
+gdOpenSheetModal('card', ex.name + ' · 答题卡模板', html, gdStripHtml(html));
+}
+function gdMakeRubric() {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.qs.length) { toast('还没有题目：先上传试卷和答案扫描件让小台识别题目'); gdCopyRubricPrompt(ex); return; }
+if (!ex.rules || !ex.rules.length) ex.rules = GD_DEFAULT_RULES.slice();
+ex.rubricAt = todayStr();
+var html = gdRubricHTML(ex);
+gdOpenSheetModal('rubric', ex.name + ' · 评分标准与细则', html, gdStripHtml(html));
+gdSaveExamCloud(ex, function (ok) { if (ok) toast('评分标准与细则已生成并保存，改卷按此细则判分'); });
+gdRenderExamBar();
+}
+function gdPrintSheet() {
+if (!GD.sheetModal || !GD.sheetModal.html) return;
+var area = byId('gdPrintArea'); if (!area) return;
+area.innerHTML = GD.sheetModal.html;
+setTimeout(function () { window.print(); }, 60);
+}
+function gdCopyRubricPrompt(ex) {
+ex = ex || gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.recId) { toast('考试还没保存，先保存'); return; }
+var t = '请帮我为「' + ex.name + '」生成/修订改卷评分标准与细则（自动改卷，考试ID：' + ex.recId + '）。\n' +
+'1. 读取本机「教师工作台·自动改卷考试」表里这条考试记录的试卷扫描件、答案扫描件；\n' +
+'2. 对照「配置」里已有的题目（qs），逐题补全：accept=该题各空可接受的表述（按空用 | 分隔，同一空多种写法用 / 分隔），note=该题评分说明（每空分值、必须写对的关键字、常见错误写法及不给分情形、标号与名称是否分开计分）；rules=全卷通用评分细则数组（选择题怎么判、填空题怎么判、错别字/涂改/未作答怎么处理）；\n' +
+'3. 把补全后的完整配置 JSON（qs 的答案和分值不动，只补 accept、note；另加 rules 数组和 rubricAt 日期）写回该记录的「配置」字段；\n' +
+'4. 完成后告诉我，我刷新工作台重新生成评分标准，后续改卷按此细则判分。';
+aiCopyText(t, '已复制评分标准修订指令，粘贴发给小台即可');
+}
+function gdOpenExamModal(id) {
+var ex = id ? gdExamById(id) : null;
+GD.editId = ex ? ex.id : '';
+GD.editWarns = [];
+txt(byId('gdModalTitle'), ex ? '编辑考试' : '新建考试');
+byId('gdEditName').value = ex ? ex.name : (state.grade + (state.gradeSubject || '生物') + '小测');
+byId('gdEditDate').value = ex ? ex.date : todayStr();
+byId('gdEditGrade').value = ex ? ex.grade : state.grade;
+byId('gdEditSubject').value = ex ? ex.subject : (state.gradeSubject || '生物');
+byId('gdEditRaw').value = '';
+GD.editQs = ex ? ex.qs.map(function (q) { return JSON.parse(JSON.stringify(q)); }) : [];
+byId('gdEditDelete').style.display = ex ? '' : 'none';
+GD.scanPaper = ex && ex.scans && ex.scans.paper ? ex.scans.paper.map(gdScanCopy) : [];
+GD.scanAnswer = ex && ex.scans && ex.scans.answer ? ex.scans.answer.map(gdScanCopy) : [];
+gdRenderScans();
+gdRenderQEdit();
+byId('gdModal').classList.add('on');
+}
+function gdCloseExamModal() {
+var m = byId('gdModal');
+if (m) m.classList.remove('on');
+GD.editId = '';
+GD.editQs = [];
+GD.editWarns = [];
+GD.scanPaper = [];
+GD.scanAnswer = [];
+}
+function gdRenderScans() {
+['paper', 'answer'].forEach(function (kind) {
+var list = kind === 'paper' ? (GD.scanPaper || []) : (GD.scanAnswer || []);
+var box = byId(kind === 'paper' ? 'gdPaperList' : 'gdAnswerList');
+var cnt = byId(kind === 'paper' ? 'gdPaperCount' : 'gdAnswerCount');
+if (cnt) cnt.textContent = list.length ? list.length + ' 张' : '未选择';
+if (!box) return;
+box.innerHTML = list.map(function (f, i) {
+return '<div class="gd-scan-item"><span title="' + escapeHtml(f.name) + '">' + escapeHtml(f.name) + '</span>' +
+'<em>' + (f.attachmentId ? '已上传' : ((gdScanSize(f.size) ? gdScanSize(f.size) + ' · ' : '') + '保存后上传')) + '</em>' +
+'<button type="button" data-scan-del="' + kind + ':' + i + '" title="移除">×</button></div>';
+}).join('');
+});
+}
+function gdScanOk(f) {
+var t = String((f && f.type) || ''), n = String((f && f.name) || '');
+return /^image\//i.test(t) || /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i.test(n) || /pdf/i.test(t) || /\.pdf$/i.test(n);
+}
+function gdScanPick(fileList, kind) {
+var files = Array.prototype.slice.call(fileList || []);
+var list = kind === 'paper' ? GD.scanPaper : GD.scanAnswer;
+files.forEach(function (f) {
+if (!gdScanOk(f)) { toast('目前支持图片或 PDF 文件：' + String(f.name || '该文件')); return; }
+if (f.size > 25 * 1024 * 1024) { toast('单个文件请控制在 25MB 以内'); return; }
+list.push({ name: String(f.name || '扫描件'), type: String(f.type || ''), size: Number(f.size) || 0, attachmentId: '', file: f });
+});
+gdRenderScans();
+}
+function gdRenderQEdit() {
+var box = byId('gdQEdit');
+if (!box) return;
+if (!GD.editQs.length) {
+box.innerHTML = '<div class="gd-empty">还没有题目：上传扫描件后点「保存考试」，把自动复制的识别指令发给小台，小台识别后这里会自动出现题目；也可以把题目和答案手动粘到上面，点「解析粘贴的题目」，这里会列出题号、答案、分值、知识点。</div>';
+return;
+}
+var full = 0, blanks = 0;
+GD.editQs.forEach(function (q) { full += gdNum(q.score); if (q.type === 'blank') blanks += (q.blanks || 1); });
+var warns = GD.editWarns && GD.editWarns.length ? '<div class="gd-warn">' + escapeHtml(GD.editWarns.join('；')) + '</div>' : '';
+var rows = GD.editQs.map(function (q, i) {
+return '<div class="gd-qe">' +
+'<span class="gd-qe-no">' + q.no + '</span>' +
+'<span class="gd-qe-type">' + (q.type === 'choice' ? '选择' : '填空' + (q.blanks > 1 ? '×' + q.blanks : '')) + '</span>' +
+'<input class="field gd-qe-ans" data-qi="' + i + '" data-qk="answer" value="' + escapeHtml(q.answer) + '" placeholder="答案">' +
+'<input class="field gd-qe-score" data-qi="' + i + '" data-qk="score" inputmode="decimal" value="' + q.score + '" title="本题总分">' +
+'<input class="field gd-qe-tag" data-qi="' + i + '" data-qk="tag" value="' + escapeHtml(q.tag || '') + '" placeholder="知识点">' +
+'</div>';
+}).join('');
+box.innerHTML = '<div class="gd-qe-sum">共 ' + GD.editQs.length + ' 题 · 满分 ' + gdRound(full) + ' 分 · 填空 ' + blanks + ' 空</div>' + warns +
+'<div class="gd-qe-head"><span>题号</span><span>题型</span><span>答案（多空用 |）</span><span>分值</span><span>知识点</span></div>' + rows;
+}
+function gdParseFromText() {
+var raw = byId('gdEditRaw').value;
+if (!raw.trim()) {
+var pn = (GD.scanPaper || []).length, an = (GD.scanAnswer || []).length;
+if (pn || an) {
+toast('扫描件不在这里解析：先点「保存考试」，再把识别指令发给小台');
+var box = byId('gdQEdit');
+if (box) box.innerHTML = '<div class="gd-warn">已选扫描件（试卷 ' + pn + ' 份、答案 ' + an + ' 份）还没识别：点下面「保存考试」后会自动复制识别指令，粘贴发给小台，小台识别完刷新就能看到题目。「解析粘贴的题目」只解析上面粘贴的文字，不会读取扫描件。</div>';
+} else {
+toast('先把题目和答案粘到上面的框里；或者上传扫描件后保存，发给小台识别');
+}
+return;
+}
+var r = gdParseRaw(raw);
+if (!r.qs.length) { toast('没解析出题目：每题以「1.」开头，答案写「答案：B」'); return; }
+GD.editQs = r.qs;
+GD.editWarns = r.warns;
+gdRenderQEdit();
+toast('已解析 ' + r.qs.length + ' 题' + (r.warns.length ? '，有 ' + r.warns.length + ' 题没找到答案' : ''));
+}
+function gdFillSample() {
+if ((GD.scanPaper || []).length || (GD.scanAnswer || []).length || (GD.editQs || []).length) {
+if (!window.confirm('「填入示例」只填入 4 道演示题，不会读取你上传的扫描件，还会覆盖当前已填的题目。\n\n真实试卷请直接点「保存考试」，再把识别指令发给小台识别。仍要填入示例吗？')) return;
+}
+byId('gdEditRaw').value = [
+'一、选择题（每题2分）',
+'1. 生物体结构和功能的基本单位是（ ） A. 细胞 B. 组织 C. 器官 D. 系统  答案：A',
+'2. 下列属于生命现象的是（ ） 答案：C',
+'二、填空题（每空2分）',
+'3. 细胞的基本结构包括______、______和______。 答案：细胞膜|细胞质|细胞核',
+'4. 绿色植物进行光合作用的场所是______。 答案：叶绿体'
+].join('\n');
+}
+function gdSaveExamModal() {
+var name = byId('gdEditName').value.trim();
+if (!name) { toast('请填写考试名称'); return; }
+var paper = GD.scanPaper || [], answer = GD.scanAnswer || [];
+if (!GD.editQs.length && !paper.length && !answer.length) { toast('请先上传试卷 / 答案扫描件并保存，或粘贴题目后点「解析粘贴的题目」'); return; }
+var empty = null;
+GD.editQs.forEach(function (q) { if (!empty && !String(q.answer || '').trim()) empty = q; });
+if (empty) { toast('第 ' + empty.no + ' 题还没填答案'); return; }
+if (!db) { toast('本机存储异常，请检查浏览器存储'); return; }
+var ex = GD.editId ? gdExamById(GD.editId) : null;
+var isNew = !ex;
+var pending = [];
+paper.concat(answer).forEach(function (sc) { if (sc.file) pending.push(sc); });
+var btn = byId('gdEditSave');
+function resetBtn() { if (btn) { btn.disabled = false; btn.textContent = '保存考试'; } }
+if (btn) { btn.disabled = true; btn.textContent = pending.length ? '上传扫描件…' : '保存中…'; }
+function commit() {
+var data = {
+name: name,
+date: byId('gdEditDate').value || todayStr(),
+grade: byId('gdEditGrade').value || state.grade,
+subject: byId('gdEditSubject').value || '生物',
+qs: GD.editQs.map(function (q) { return JSON.parse(JSON.stringify(q)); }),
+scans: { paper: paper.map(gdScanCopy), answer: answer.map(gdScanCopy) }
+};
+if (!ex) {
+ex = { id: gdUid(), recId: '', name: '', date: '', grade: '', subject: '', qs: [], ratio: 1 / 3, updated: '', scans: { paper: [], answer: [] } };
+GD.exams.unshift(ex);
+}
+for (var k in data) if (data.hasOwnProperty(k)) ex[k] = data[k];
+gdSaveExamCloud(ex, function (ok) {
+resetBtn();
+if (!ok) {
+if (isNew) GD.exams = GD.exams.filter(function (e) { return e !== ex; });
+return;
+}
+GD.examId = ex.id;
+GD.sheetName = '';
+var needPaper = !ex.qs.length && ((ex.scans.paper && ex.scans.paper.length) || (ex.scans.answer && ex.scans.answer.length));
+gdCloseExamModal();
+gdRenderAll();
+if (needPaper) {
+gdCopyPaperPrompt(ex);
+toast('考试已保存，识别指令已复制，粘贴发给小台识别题目');
+} else {
+toast(isNew ? '考试已创建，可以上传答卷了' : '考试已更新');
+}
+});
+}
+function uploadNext(i) {
+if (i >= pending.length) { commit(); return; }
+var sc = pending[i];
+if (btn) btn.textContent = '上传扫描件 ' + (i + 1) + '/' + pending.length;
+var f = sc.file;
+var isImg = /^image\//i.test(f.type || '') || /\.(jpe?g|png|webp|bmp|heic)$/i.test(f.name || '');
+var go = function (file) {
+db.uploadFile({ nodeId: DB_EXAM, file: file }).then(function (item) {
+sc.attachmentId = String(item && item.attachmentId || '');
+sc.name = String(item && item.name || sc.name);
+sc.type = String(item && item.fileType || sc.type);
+sc.size = Number(item && item.fileSize || sc.size) || 0;
+delete sc.file;
+uploadNext(i + 1);
+}).catch(function (err) {
+console.error('[gd] 扫描件上传失败', err);
+resetBtn();
+toast('扫描件上传失败，请检查浏览器存储');
+});
+};
+if (isImg) gdCompressImage(f, go); else go(f);
+}
+uploadNext(0);
+}
+function gdDeleteExam(ex) {
+if (!db || !ex.recId) { toast('本机存储异常'); return; }
+var shs = GD.sheets.filter(function (s) { return s.examId === ex.recId && s.recId; });
+var jobs = shs.map(function (s) {
+return db.deleteRecord({ databaseId: DB_SHEET, recordId: s.recId }).catch(function () {});
+});
+jobs.push(db.deleteRecord({ databaseId: DB_EXAM, recordId: ex.recId }));
+GD.selfWriteAt = Date.now();
+Promise.all(jobs).then(function () {
+GD.exams = GD.exams.filter(function (e) { return e.id !== ex.id; });
+GD.sheets = GD.sheets.filter(function (s) { return s.examId !== ex.recId; });
+GD.examId = GD.exams.length ? GD.exams[0].id : '';
+GD.sheetName = '';
+gdCloseExamModal();
+toast('已删除考试');
+gdRenderAll();
+}).catch(function (err) {
+console.error('[gd] 删除失败', err);
+toast('删除失败，请稍后重试');
+});
+}
+function gdCsvCell(s) {
+var t = String(s == null ? '' : s);
+if (/[",\n]/.test(t)) t = '"' + t.replace(/"/g, '""') + '"';
+return t;
+}
+function gdDownload(filename, content) {
+var blob = new Blob(['\ufeff' + content], { type: 'text/csv;charset=utf-8' });
+var url = URL.createObjectURL(blob);
+var a = document.createElement('a');
+a.href = url; a.download = filename; document.body.appendChild(a); a.click();
+setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 400);
+}
+function gdWrongRank(ex) {
+var rows = gdAllGrades(ex);
+return ex.qs.map(function (q, i) {
+var wn = [];
+rows.forEach(function (r) { if (r.detail[i] && !r.detail[i].ok) wn.push(r.name); });
+return { q: q, wrong: wn };
+}).filter(function (x) { return x.wrong.length; }).sort(function (a, b) { return b.wrong.length - a.wrong.length || a.q.no - b.q.no; });
+}
+function gdPrintWrong() {
+var ex = gdExam(); if (!ex) return;
+var area = byId('gdPrintArea');
+if (!area) return;
+var rows = gdAllGrades(ex);
+if (!rows.length) { toast('还没有作答'); return; }
+var html = '<h2>' + escapeHtml(ex.name) + ' · 错题本</h2><p class="gd-print-sub">' + escapeHtml(ex.grade + ' ' + ex.subject + ' · ' + ex.date) + '</p>';
+if (GD.wrongWho === '__all') {
+html += '<h3>全班错题排行</h3><table><thead><tr><th>题号</th><th>题型</th><th>正确答案</th><th>错误人数</th><th>错的学生</th><th>知识点</th></tr></thead><tbody>';
+gdWrongRank(ex).forEach(function (x) {
+html += '<tr><td>' + x.q.no + '</td><td>' + (x.q.type === 'choice' ? '选择' : '填空') + '</td><td>' + escapeHtml(gdAnswerShow(x.q)) + '</td><td>' + x.wrong.length + '</td><td>' + escapeHtml(x.wrong.join('、')) + '</td><td>' + escapeHtml(x.q.tag || '—') + '</td></tr>';
+});
+html += '</tbody></table>';
+} else {
+var wl = gdWrongListFor(GD.wrongWho) || [];
+html += '<h3>' + escapeHtml(GD.wrongWho) + '（错 ' + wl.length + ' 题）</h3>';
+if (!wl.length) html += '<p>全对，没有错题。</p>';
+else {
+html += '<table><thead><tr><th>题号</th><th>题型</th><th>我的答案</th><th>正确答案</th><th>得分</th><th>知识点</th></tr></thead><tbody>';
+wl.forEach(function (w) {
+html += '<tr><td>' + w.no + '</td><td>' + (w.type === 'choice' ? '选择' : '填空') + '</td><td>' + escapeHtml(w.mine || '未答') + '</td><td>' + escapeHtml(gdAnswerShow(w.q)) + '</td><td>' + w.got + ' / ' + w.full + '</td><td>' + escapeHtml(w.tag || '—') + '</td></tr>';
+});
+html += '</tbody></table>';
+}
+}
+area.innerHTML = html;
+setTimeout(function () { window.print(); }, 60);
+}
+function gdExportWrongCsv() {
+var ex = gdExam(); if (!ex) { toast('先选考试'); return; }
+var rows = gdAllGrades(ex);
+if (!rows.length) { toast('还没有作答'); return; }
+var lines = [];
+if (GD.wrongWho === '__all') {
+lines.push(['题号', '题型', '正确答案', '错误人数', '错误率', '错的学生', '知识点'].join(','));
+gdWrongRank(ex).forEach(function (x) {
+lines.push([x.q.no, x.q.type === 'choice' ? '选择' : '填空', gdAnswerShow(x.q), x.wrong.length, Math.round(x.wrong.length / rows.length * 100) + '%', x.wrong.join('、'), x.q.tag || ''].map(gdCsvCell).join(','));
+});
+} else {
+var wl = gdWrongListFor(GD.wrongWho) || [];
+lines.push(['姓名', '题号', '题型', '我的答案', '正确答案', '得分', '满分', '知识点'].join(','));
+wl.forEach(function (w) {
+lines.push([GD.wrongWho, w.no, w.type === 'choice' ? '选择' : '填空', w.mine || '未答', gdAnswerShow(w.q), w.got, w.full, w.tag || ''].map(gdCsvCell).join(','));
+});
+}
+gdDownload(ex.name + (GD.wrongWho === '__all' ? '-全班错题排行' : '-' + GD.wrongWho + '-错题本') + '.csv', lines.join('\n'));
+toast('已导出 CSV');
+}
+function gdSyncToGrade() {
+var ex = gdExam(); if (!ex) { toast('先选考试'); return; }
+if (!db) { toast('本机存储异常'); return; }
+if (!ex.qs || !ex.qs.length) { toast('这场考试还没有题目，先识别题目'); return; }
+var rows = gdAllGrades(ex);
+if (!rows.length) { toast('还没有学生作答'); return; }
+var btn = byId('gdSyncGrade');
+if (btn) { btn.disabled = true; btn.textContent = '同步中 0/' + rows.length; }
+gdCloudList(DB_GRADE, function (recs) {
+if (!recs) {
+if (btn) btn.disabled = false;
+gdRenderSyncGrade();
+toast('读取成绩表失败，请检查网络后重试');
+return;
+}
+var exist = {};
+recs.forEach(function (rc) {
+if ((rc[G_SUB] || '') !== ex.subject) return;
+if ((rc[G_ITEM] || '') !== ex.name) return;
+if (fmtDay(rc[G_DATE]) !== ex.date) return;
+exist[String(rc[G_STU] || '').trim()] = String(rc._id || rc.record_id || '');
+});
+var ok = 0, add = 0, upd = 0, fail = 0;
+function finish() {
+if (btn) btn.disabled = false;
+var jump = function () {
+if (state.grade !== ex.grade) switchGrade(ex.grade);
+state.gradeSubject = ex.subject;
+state.recItem = ex.name;
+refreshAll();
+gdRenderAll();
+};
+if (typeof loadRecs === 'function') loadRecs(jump); else jump();
+toast(fail ? ('已同步 ' + ok + ' 人，失败 ' + fail + ' 人') : ('已同步 ' + ok + ' 人到成绩列表：' + ex.subject + ' · ' + ex.name + (upd ? '（更新 ' + upd + ' 条）' : '')));
+}
+function step(k) {
+if (k >= rows.length) { finish(); return; }
+var r = rows[k];
+var props = gradePayload(r.name, ex.subject, ex.name, r.total, '分', ex.date, '自动改卷');
+var id = exist[r.name] || '';
+var req = id
+? db.updateRecord({ databaseId: DB_GRADE, recordId: id, properties: props })
+: db.addRecord({ databaseId: DB_GRADE, properties: props });
+if (btn) btn.textContent = '同步中 ' + (k + 1) + '/' + rows.length;
+req.then(function (res) {
+ok++;
+if (id) upd++;
+else { add++; if (res && (res.id || res._id)) exist[r.name] = String(res.id || res._id); }
+step(k + 1);
+}).catch(function (err) {
+console.error('[gd] 同步成绩失败', r.name, err);
+fail++;
+step(k + 1);
+});
+}
+step(0);
+});
+}
+
+function gdCountIntoPoints() {
+var ex = gdExam(); if (!ex) { toast('先选考试'); return; }
+if (!db) { toast('本机存储异常'); return; }
+var rows = gdAllGrades(ex);
+if (!rows.length) { toast('还没有学生作答'); return; }
+var fresh = rows.filter(function (r) { return !r.sh.counted; });
+if (!fresh.length) { toast('这次考试已经计入过总积分了'); return; }
+var factor = ex.ratio || 1 / 3;
+var label = gdRatioLabel(factor);
+var totalRaw = 0, totalAdd = 0;
+fresh.forEach(function (r) { totalRaw += r.total; totalAdd += Math.round(r.total * factor); });
+var ask = '把「' + ex.name + '」共 ' + fresh.length + ' 人的得分按 ' + label + ' 计入总积分？\n原始合计 ' + gdRound(totalRaw) + ' 分 → 实际计入 ' + totalAdd + ' 分（每人四舍五入取整，不保留小数）\n同时会写入成绩表（项目：' + ex.name + '）。';
+if (!window.confirm(ask)) return;
+var btn = byId('gdCountBtn');
+if (btn) { btn.disabled = true; btn.textContent = '计入中 0/' + fresh.length; }
+var ok = 0, fail = 0;
+function step(k) {
+if (k >= fresh.length) {
+if (btn) btn.disabled = false;
+gdRenderAll();
+refreshAll();
+if (typeof loadRecs === 'function') loadRecs();
+toast(fail ? ('已计入 ' + ok + ' 人，失败 ' + fail + ' 人') : ('已把 ' + ok + ' 人的成绩按 ' + label + ' 计入总积分'));
+return;
+}
+var r = fresh[k];
+var row = null;
+for (var i = 0; i < state.rows.length; i++) {
+if (gradeOf(state.rows[i]) === ex.grade && studentName(state.rows[i]) === r.name) { row = state.rows[i]; break; }
+}
+if (!row) { fail++; step(k + 1); return; }
+var points = Math.round(r.total * factor);
+var flow = parseFlow(row);
+flow.push({ t: flowStamp(flow), v: points, r: ex.name + '·计入' + label, d: ex.date });
+row[F_SCORE] = scoreOf(row) + points;
+row[F_FLOW] = JSON.stringify(flow);
+if (btn) btn.textContent = '计入中 ' + (k + 1) + '/' + fresh.length;
+pushRecord(row, function (good) {
+if (!good) { fail++; step(k + 1); return; }
+var note = '自动改卷 已计入积分(' + label + ')';
+var existId = findRecId(r.name, ex.subject, ex.name, ex.date);
+var props = gradePayload(r.name, ex.subject, ex.name, r.total, '分', ex.date, note);
+var greq = existId
+? db.updateRecord({ databaseId: DB_GRADE, recordId: existId, properties: props })
+: db.addRecord({ databaseId: DB_GRADE, properties: props });
+greq.then(function () {
+r.sh.counted = '已计入(' + label + ')';
+return db.updateRecord({ databaseId: DB_SHEET, recordId: r.sh.recId, properties: { '计入标记': { text: r.sh.counted } } });
+}).then(function () { ok++; step(k + 1); })
+.catch(function (err) { console.error('[gd] 计入失败', err); fail++; step(k + 1); });
+});
+}
+step(0);
+}
+
+function gdBindEvents() {
+if (!byId('gdExamSel')) return;
+byId('gdExamSel').addEventListener('change', function () {
+GD.examId = this.value; GD.sheetName = ''; GD.photoPage = 0; GD.wrongWho = '__all';
+gdRenderAll();
+});
+byId('gdNewExam').addEventListener('click', function () { gdOpenExamModal(''); });
+byId('gdEditExam').addEventListener('click', function () {
+var ex = gdExam(); if (!ex) { toast('先新建一场考试'); return; }
+gdOpenExamModal(ex.id);
+});
+byId('gdDelExam').addEventListener('click', function () {
+var ex = gdExam(); if (!ex) { toast('还没有考试'); return; }
+if (!window.confirm('删除考试「' + ex.name + '」？它的答卷和照片也会一起删掉。')) return;
+gdDeleteExam(ex);
+});
+byId('gdCopyPrompt').addEventListener('click', gdCopyPrompt);
+if (byId('gdMakeSheet')) byId('gdMakeSheet').addEventListener('click', gdMakeAnswerSheet);
+if (byId('gdMakeRubric')) byId('gdMakeRubric').addEventListener('click', gdMakeRubric);
+if (byId('gdSheetClose')) byId('gdSheetClose').addEventListener('click', gdCloseSheetModal);
+if (byId('gdSheetClose2')) byId('gdSheetClose2').addEventListener('click', gdCloseSheetModal);
+if (byId('gdSheetPrint')) byId('gdSheetPrint').addEventListener('click', gdPrintSheet);
+if (byId('gdSheetPrompt')) byId('gdSheetPrompt').addEventListener('click', function () { gdCopyRubricPrompt(gdExam()); });
+if (byId('gdSheetModal')) byId('gdSheetModal').addEventListener('click', function (e) { if (e.target === this) gdCloseSheetModal(); });
+byId('gdRefresh').addEventListener('click', function () { gdLoad(function () { toast('已刷新本机数据'); }); });
+if (byId('gdRevStudent')) byId('gdRevStudent').addEventListener('change', function () {
+GD.sheetName = this.value || ''; GD.photoPage = 0;
+gdOpenSub('review');
+gdRenderStudents(); gdRenderReview();
+var p = byId('gdReviewPanel');
+if (p && p.scrollIntoView) { try { p.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (er) {} }
+});
+if (byId('gdTotalScore')) {
+var totalTimer = null;
+byId('gdTotalScore').addEventListener('input', function () {
+var el = this; if (totalTimer) clearTimeout(totalTimer);
+if (el.value === '') return;
+var n = Number(el.value); if (!isFinite(n) || n < 0) return;
+totalTimer = setTimeout(function () { totalTimer = null; gdSetTotalScore(el.value); }, 450);
+});
+byId('gdTotalScore').addEventListener('change', function () { if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; } gdSetTotalScore(this.value); });
+}
+if (byId('gdTotalReset')) byId('gdTotalReset').addEventListener('click', gdResetTotalScore);
+byId('gdStudents').addEventListener('click', function (e) {
+var card = e.target.closest ? e.target.closest('.gd-stu') : null;
+if (!card) return;
+GD.sheetName = card.getAttribute('data-name'); GD.photoPage = 0;
+gdOpenSub('review');
+gdRenderStudents(); gdRenderReview();
+var p = byId('gdReviewPanel');
+if (p && p.scrollIntoView) { try { p.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (er) {} }
+});
+byId('gdUpBtn').addEventListener('click', function () {
+if (!gdExam()) { toast('先新建考试'); return; }
+if (!GD.sheetName) { toast('先点一个学生；如果是全班合并扫描件，请用上方「上传全班答卷（合并文件）」'); return; }
+byId('gdFile').click();
+});
+byId('gdClassPick').addEventListener('click', function () {
+if (!gdExam()) { toast('先新建考试'); return; }
+byId('gdClassFile').click();
+});
+byId('gdClassFile').addEventListener('change', function () {
+var files = this.files; if (files && files.length) gdUploadClassFiles(files);
+this.value = '';
+});
+byId('gdClassPrompt').addEventListener('click', function () {
+var ex = gdExam(); if (!ex) { toast('先新建考试'); return; }
+if (!ex.recId) { toast('考试还没保存，先保存'); return; }
+if (!(ex.scans && ex.scans.sheets && ex.scans.sheets.length)) { toast('先上传全班答卷扫描件'); return; }
+gdCopyClassSheetPrompt(ex);
+});
+byId('gdClassList').addEventListener('click', function (e) {
+var b = e.target && e.target.closest ? e.target.closest('[data-class-del]') : null;
+if (!b) return;
+var ex = gdExam(); if (!ex || !ex.scans || !ex.scans.sheets) return;
+var idx = parseInt(b.getAttribute('data-class-del'), 10);
+if (idx < 0 || idx >= ex.scans.sheets.length) return;
+if (!window.confirm('移除这份全班答卷扫描件？')) return;
+ex.scans.sheets.splice(idx, 1);
+gdSaveExamCloud(ex, function () { gdRenderClassScans(); toast('已移除'); });
+});
+byId('gdFile').addEventListener('change', function () {
+var files = this.files; if (files && files.length) gdUploadFiles(files);
+this.value = '';
+});
+byId('gdSaveSheet').addEventListener('click', gdSaveNow);
+if (byId('gdAutoSyncGrade')) {
+byId('gdAutoSyncGrade').checked = GD.autoSyncGrade;
+byId('gdAutoSyncGrade').addEventListener('change', function () {
+GD.autoSyncGrade = !!this.checked;
+try { localStorage.setItem('wb_p7_gd_autosync', GD.autoSyncGrade ? '1' : '0'); } catch (e) {}
+gdRenderSaveState(gdExam() ? gdSheetOf(gdExam().id, GD.sheetName, false) : null);
+});
+}
+byId('gdConfirmBtn').addEventListener('click', gdConfirmSheet);
+byId('gdClearSheet').addEventListener('click', gdClearSheet);
+byId('gdAnswers').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-pick]') : null;
+if (!b) return;
+gdPickChoice(parseInt(b.getAttribute('data-pick'), 10), b.getAttribute('data-v'));
+});
+byId('gdAnswers').addEventListener('input', function (e) {
+var el = e.target;
+if (!el || !el.getAttribute) return;
+var qn = el.getAttribute('data-blank');
+if (qn == null) return;
+gdSetBlank(parseInt(qn, 10), parseInt(el.getAttribute('data-b'), 10), el.value);
+});
+byId('gdAnswers').addEventListener('input', function (e) {
+var el = e.target;
+var qn = el && el.getAttribute ? el.getAttribute('data-score') : null;
+if (qn == null || el.value === '') return;
+var n = Number(el.value); if (!isFinite(n) || n < 0) return;
+if (el._gdScoreTimer) clearTimeout(el._gdScoreTimer);
+el._gdScoreTimer = setTimeout(function () { el._gdScoreTimer = null; gdSetScore(parseInt(qn, 10), el.value); }, 350);
+});
+byId('gdAnswers').addEventListener('change', function (e) {
+var el = e.target;
+if (!el || !el.getAttribute) return;
+var qn = el.getAttribute('data-score');
+if (qn == null) return;
+if (el._gdScoreTimer) { clearTimeout(el._gdScoreTimer); el._gdScoreTimer = null; }
+gdSetScore(parseInt(qn, 10), el.value);
+});
+byId('gdAnswers').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-score-reset]') : null;
+if (!b) return;
+gdResetScore(parseInt(b.getAttribute('data-score-reset'), 10));
+});
+byId('gdPhoto').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-pg]') : null;
+if (!b) return;
+GD.photoPage = parseInt(b.getAttribute('data-pg'), 10);
+var ex = gdExam(); if (!ex || !GD.sheetName) return;
+gdRenderPhoto(gdSheetOf(ex.id, GD.sheetName, true));
+});
+if (byId('gdPaperTabs')) byId('gdPaperTabs').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-pmode]') : null;
+if (!b) return;
+GD.paperMode = b.getAttribute('data-pmode');
+try { localStorage.setItem('wb_p7_gd_paper', GD.paperMode); } catch (er) {}
+gdRenderPaperTabs(); gdRenderMarkedPaper();
+});
+if (byId('gdPhoto')) byId('gdPhoto').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-pgstep],[data-pzoom]') : null;
+if (!b) return;
+if (b.getAttribute('data-pzoom')) { GD.paperZoom = !GD.paperZoom; gdRenderMarkedPaper(); return; }
+var d = Number(b.getAttribute('data-pgstep')) || 0;
+GD.paperIdx = Math.max(0, (GD.paperIdx || 0) + d);
+gdRenderMarkedPaper();
+});
+if (byId('gdMarkToggle')) byId('gdMarkToggle').addEventListener('change', function () { gdSetMark(this.checked); });
+if (byId('gdOnlyWrongBtn')) byId('gdOnlyWrongBtn').addEventListener('click', function () {
+GD.onlyWrong = !GD.onlyWrong;
+this.textContent = GD.onlyWrong ? '显示全部题' : '只看错题';
+this.classList.toggle('on', GD.onlyWrong);
+gdRenderReview();
+});
+if (byId('gdMarkBoard')) byId('gdMarkBoard').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-mk-name]') : null;
+if (!b) return;
+GD.sheetName = b.getAttribute('data-mk-name'); GD.photoPage = 0; GD.onlyWrong = false;
+GD.paperIdx = (Number(b.getAttribute('data-mk-no')) || 0) <= 18 ? 0 : 1;
+var ow = byId('gdOnlyWrongBtn'); if (ow) { ow.textContent = '只看错题'; ow.classList.remove('on'); }
+gdOpenSub('review');
+gdRenderStudents(); gdRenderReview();
+var p = byId('gdReviewPanel');
+if (p && p.scrollIntoView) { try { p.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (er) {} }
+var q = document.querySelector('#gdAnswers .gd-q[data-q="' + b.getAttribute('data-mk-no') + '"]');
+if (q && q.scrollIntoView) { try { setTimeout(function () { q.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 180); } catch (er) {} }
+});
+byId('gdScoreBody').addEventListener('click', function (e) {
+var b = e.target.closest ? e.target.closest('[data-goto]') : null;
+if (!b) return;
+GD.sheetName = b.getAttribute('data-goto'); GD.photoPage = 0; GD.paperIdx = 0;
+gdOpenSub('review');
+gdRenderStudents(); gdRenderReview();
+var p = byId('gdReviewPanel');
+if (p && p.scrollIntoView) { try { p.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (er) {} }
+});
+byId('gdWrongWho').addEventListener('change', function () { GD.wrongWho = this.value; gdRenderWrong(); });
+byId('gdWrongPrint').addEventListener('click', gdPrintWrong);
+byId('gdWrongCsv').addEventListener('click', gdExportWrongCsv);
+byId('gdRatio').addEventListener('change', function () {
+var ex = gdExam(); if (!ex) return;
+var r = GD_RATIOS[this.selectedIndex] || GD_RATIOS[2];
+ex.ratio = r.v;
+gdRenderPoints(); gdRenderExamBar();
+gdSaveExamCloud(ex, function () {});
+});
+byId('gdCountBtn').addEventListener('click', gdCountIntoPoints);
+byId('gdSyncGrade').addEventListener('click', gdSyncToGrade);
+byId('gdModalClose').addEventListener('click', gdCloseExamModal);
+byId('gdModal').addEventListener('click', function (e) { if (e.target === this) gdCloseExamModal(); });
+byId('gdPaperPick').addEventListener('click', function () { byId('gdPaperFile').click(); });
+byId('gdAnswerPick').addEventListener('click', function () { byId('gdAnswerFile').click(); });
+byId('gdPaperFile').addEventListener('change', function () { if (this.files && this.files.length) gdScanPick(this.files, 'paper'); this.value = ''; });
+byId('gdAnswerFile').addEventListener('change', function () { if (this.files && this.files.length) gdScanPick(this.files, 'answer'); this.value = ''; });
+byId('gdModal').addEventListener('click', function (e) {
+var b = e.target && e.target.closest ? e.target.closest('[data-scan-del]') : null;
+if (!b) return;
+var parts = String(b.getAttribute('data-scan-del') || '').split(':');
+var list = parts[0] === 'paper' ? GD.scanPaper : GD.scanAnswer;
+var idx = parseInt(parts[1], 10);
+if (list && idx >= 0 && idx < list.length) list.splice(idx, 1);
+gdRenderScans();
+});
+byId('gdParseBtn').addEventListener('click', gdParseFromText);
+byId('gdSampleBtn').addEventListener('click', gdFillSample);
+byId('gdEditSave').addEventListener('click', gdSaveExamModal);
+byId('gdEditDelete').addEventListener('click', function () {
+var ex = gdExam(); if (!ex) return;
+if (!window.confirm('删除考试「' + ex.name + '」？它的答卷和照片也会一起删掉。')) return;
+gdDeleteExam(ex);
+});
+byId('gdQEdit').addEventListener('input', function (e) {
+var el = e.target;
+if (!el || !el.getAttribute) return;
+var idx = el.getAttribute('data-qi'); if (idx == null) return;
+var k = el.getAttribute('data-qk'); var q = GD.editQs[parseInt(idx, 10)];
+if (!q) return;
+var v = el.value;
+if (k === 'score') {
+q.score = gdNum(v);
+if (q.type === 'blank' && q.blanks) q.perBlank = gdRound(q.score / q.blanks);
+} else if (k === 'answer') {
+if (q.type === 'choice') q.answer = String(v).toUpperCase().replace(/[^A-Z]/g, '');
+else {
+q.answer = String(v).split(/[|｜]/).map(function (x) { return x.trim(); }).join('|');
+q.blanks = Math.max(1, q.answer.split('|').length);
+if (q.perBlank) q.score = gdRound(q.perBlank * q.blanks);
+}
+} else if (k === 'tag') {
+q.tag = v;
+}
+});
+}
+function gdFlushCurrent() {
+var ex = gdExam();
+var sh = ex && GD.sheetName ? gdSheetOf(ex.id, GD.sheetName, false) : null;
+if (!sh || sh._saving || (sh._rev || 0) <= (sh._savedRev || 0)) return;
+if (GD.saveTimer) { clearTimeout(GD.saveTimer); GD.saveTimer = null; }
+gdSaveSheet(sh, function () {});
+}
+function gdInit() {
+gdBindEvents();
+document.addEventListener('visibilitychange', function () { if (document.hidden) gdFlushCurrent(); });
+window.addEventListener('pagehide', gdFlushCurrent);
+window.addEventListener('beforeunload', function (e) {
+var ex = gdExam();
+var sh = ex && GD.sheetName ? gdSheetOf(ex.id, GD.sheetName, false) : null;
+if (sh && (sh._saving || (sh._rev || 0) > (sh._savedRev || 0))) {
+e.preventDefault();
+e.returnValue = '';
+}
+});
+gdLoad();
+}
+
+function bindRosterEvents() {
+['btnImportRoster', 'btnRosterTop'].forEach(function (id) {
+var el = byId(id);
+if (el) el.addEventListener('click', openRoster);
+});
+['rosterClose', 'rosterCancel'].forEach(function (id) {
+var el = byId(id);
+if (el) el.addEventListener('click', closeRoster);
+});
+var rm = byId('rosterModal');
+if (rm) rm.addEventListener('click', function (e) { if (e.target === rm) closeRoster(); });
+var rt = byId('rosterText');
+if (rt) rt.addEventListener('input', updateRosterPreview);
+var rf = byId('rosterFile');
+if (rf) rf.addEventListener('change', function (e) {
+var f = e.target.files && e.target.files[0];
+if (!f) return;
+var reader = new FileReader();
+reader.onload = function () {
+var txt = String(reader.result || '');
+if (txt.indexOf('\ufffd') >= 0 && typeof TextDecoder !== 'undefined') {
+try {
+var buf = new TextDecoder('gbk').decode(new TextEncoder().encode(txt));
+if (buf.indexOf('\ufffd') < 0) txt = buf;
+} catch (err) {}
+}
+byId('rosterText').value = txt;
+updateRosterPreview();
+};
+reader.readAsText(f, 'utf-8');
+});
+var rc = byId('rosterConfirm');
+if (rc) rc.addEventListener('click', doRosterImport);
+var ib = byId('btnImportBackup');
+var bf = byId('backupFile');
+if (ib && bf) {
+ib.addEventListener('click', function () { bf.value = ''; bf.click(); });
+bf.addEventListener('change', function (e) { importBackupFile(e.target.files && e.target.files[0]); });
+}
+document.addEventListener('click', function (e) {
+var t = e.target;
+if (t && t.id === 'btnRosterEmpty') openRoster();
+});
+}
+
+/* ---------- 学生名单导入 / 全量备份（本机独立版） ---------- */
+function openRoster() {
+var m = byId('rosterModal');
+if (!m) return;
+byId('rosterGrade').value = state.grade === '九年级' ? '九年级' : '七年级';
+byId('rosterMode').value = 'append';
+byId('rosterText').value = '';
+byId('rosterFile').value = '';
+byId('rosterPreview').textContent = '粘贴或选择文件后显示识别结果';
+m.className = 'modal on';
+setTimeout(function () { try { byId('rosterText').focus(); } catch (e) {} }, 80);
+}
+function closeRoster() {
+var m = byId('rosterModal');
+if (m) m.className = 'modal';
+}
+function parseRosterText(text) {
+var lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+var out = [], seen = {};
+lines.forEach(function (raw) {
+var line = String(raw || '').replace(/^\ufeff/, '').trim();
+if (!line) return;
+var parts = line.split(/[\t,，;；]+|\s{2,}/);
+if (parts.length < 2) parts = line.split(/\s+/);
+parts = parts.map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+if (!parts.length) return;
+if (/^(学号|序号|姓名|学生姓名|性别|班级|编号|序号\/姓名)$/.test(parts[0])) return;
+var name = '', gender = '';
+if (parts.length >= 2 && /^[男女]$/.test(parts[1])) { name = parts[0]; gender = parts[1]; }
+else if (parts.length >= 3 && /^\d+$/.test(parts[0]) && /^[男女]$/.test(parts[2])) { name = parts[1]; gender = parts[2]; }
+else if (parts.length >= 2 && /^\d+$/.test(parts[0])) { name = parts[1]; }
+else { name = parts[0]; }
+name = name.trim();
+if (!name || name.length > 24 || seen[name]) return;
+seen[name] = 1;
+out.push({ name: name, gender: gender });
+});
+return out;
+}
+function updateRosterPreview() {
+var list = parseRosterText(byId('rosterText').value);
+var box = byId('rosterPreview');
+if (!list.length) { box.textContent = '粘贴或选择文件后显示识别结果'; return; }
+var sample = list.slice(0, 15).map(function (x) { return x.name + (x.gender ? '(' + x.gender + ')' : ''); }).join('、');
+box.innerHTML = '<b>识别到 ' + list.length + ' 人</b><br>' + escapeHtml(sample) + (list.length > 15 ? ' …' : '');
+}
+function rosterAddList(list, grade, done, fail) {
+var i = 0;
+(function next() {
+if (i >= list.length) { done(); return; }
+var it = list[i++];
+var props = {};
+props[F_NAME] = { text: it.name };
+if (it.gender) props[F_GENDER] = { select: it.gender };
+props[F_GRADE] = { select: grade };
+props[F_SCORE] = { number: 0 };
+db.addRecord({ databaseId: DATABASE_ID, properties: props }).then(next).catch(fail);
+})();
+}
+function doRosterImport() {
+if (!db) { toast('本机存储不可用'); return; }
+var grade = byId('rosterGrade').value || '七年级';
+var mode = byId('rosterMode').value || 'append';
+var list = parseRosterText(byId('rosterText').value);
+if (!list.length) { toast('没有识别到学生姓名，请检查输入'); return; }
+var btn = byId('rosterConfirm');
+btn.disabled = true; btn.textContent = '导入中…';
+function fail(err) {
+console.error('[roster] 导入失败', err);
+btn.disabled = false; btn.textContent = '确认导入';
+toast('导入失败，可能是浏览器存储空间不足');
+}
+function finish(added, skipped) {
+btn.disabled = false; btn.textContent = '确认导入';
+closeRoster();
+switchGrade(grade);
+loadAll();
+toast('已导入 ' + added + ' 人' + (skipped ? '，跳过重名 ' + skipped + ' 人' : ''));
+}
+function clearGrade(cb) {
+db.query({ databaseId: DATABASE_ID, pageSize: 9999 }).then(function (res) {
+var rows = (res.results || []).filter(function (r) { return gradeOf(r) === grade; });
+var i = 0;
+(function next() {
+if (i >= rows.length) { cb(); return; }
+db.deleteRecord({ databaseId: DATABASE_ID, recordId: rows[i++]._id }).then(next).catch(next);
+})();
+}).catch(function () { cb(); });
+}
+if (mode === 'replace') {
+clearGrade(function () { rosterAddList(list, grade, function () { finish(list.length, 0); }, fail); });
+} else {
+db.query({ databaseId: DATABASE_ID, pageSize: 9999 }).then(function (res) {
+var exist = {};
+(res.results || []).forEach(function (r) { if (gradeOf(r) === grade) exist[studentName(r)] = 1; });
+var fresh = list.filter(function (x) { return !exist[x.name]; });
+var skipped = list.length - fresh.length;
+if (!fresh.length) { btn.disabled = false; btn.textContent = '确认导入'; closeRoster(); toast('这些姓名都已存在，跳过 ' + skipped + ' 人'); return; }
+rosterAddList(fresh, grade, function () { finish(fresh.length, skipped); }, fail);
+}).catch(fail);
+}
+}
+function importBackupFile(file) {
+if (!file || !db) return;
+var reader = new FileReader();
+reader.onload = function () {
+var data;
+try { data = JSON.parse(String(reader.result || '')); }
+catch (e) { toast('备份文件格式不对，不是有效 JSON'); return; }
+var tables = null;
+if (data && data.tables && typeof data.tables === 'object') tables = data.tables;
+else if (Object.prototype.toString.call(data) === '[object Array]') tables = { students: data };
+if (!tables) { toast('备份文件里没有可导入的数据'); return; }
+var mode = window.confirm('点「确定」覆盖当前全部数据；点「取消」合并追加（保留现有数据）') ? 'replace' : 'merge';
+try {
+db.restore(tables, mode);
+loadAll();
+loadKbCloud(function () { kbFillUrls(); });
+gdLoad();
+toast(mode === 'replace' ? '备份已恢复（覆盖）' : '备份已合并导入');
+} catch (e) { toast('导入失败：' + (e.message || '存储空间不足')); }
+};
+reader.readAsText(file, 'utf-8');
+}
+
+/* ---------- 启动 ---------- */
+function boot() {
+bindEvents();
+bindRosterEvents();
+applyZoom(false);
+loadDocs();
+renderDocs();
+loadPlan();
+loadQb();
+loadKb();
+gdInit();
+try { if (localStorage.getItem('wb_p7_grade') === '九年级') state.grade = '九年级'; } catch (e) {}
+byId('gDate').value = todayStr();
+fillItemList();
+initTest();
+boardFillItems();
+initAI();
+updateGradeUI();
+try {
+reasonStore.up = localStorage.getItem('wb_p7_reason_up') || '';
+reasonStore.down = localStorage.getItem('wb_p7_reason_down') || '';
+} catch (e) {}
+state.reason = reasonStore.up;
+renderReasonChips();
+try { if (localStorage.getItem('wb_p7_room') === '1') applyRoom(true); } catch (e) {}
+var actTab = document.querySelector('.tab.active');
+updateNavCur(actTab ? actTab.getAttribute('data-view') : 'score');
+startAutoSync();
+var pending = Object.keys(loadRetry()).length;
+if (pending) {
+setTimeout(function () {
+toast('有 ' + pending + ' 条改动还没存上，正在自动补传');
+flushRetry();
+}, 3500);
+}
+loadSchema();
+loadAll();
+if (typeof db !== 'undefined' && db && typeof db.onUpdated === 'function') {
+var timer = null;
+db.onUpdated(function (payload) {
+var ids = (payload && payload.databaseIds) || [];
+if (ids.indexOf(DATABASE_ID) === -1 && ids.indexOf(DB_GRADE) === -1 && ids.indexOf(DB_KB) === -1 && ids.indexOf(DB_EXAM) === -1 && ids.indexOf(DB_SHEET) === -1) return;
+if (timer) clearTimeout(timer);
+timer = setTimeout(function () {
+if (ids.indexOf(DB_KB) !== -1 && ids.indexOf(DATABASE_ID) === -1 && ids.indexOf(DB_GRADE) === -1) { loadKbCloud(function () { kbFillUrls(); }); }
+else { loadAll(); loadKbCloud(function () { kbFillUrls(); }); }
+if ((ids.indexOf(DB_EXAM) !== -1 || ids.indexOf(DB_SHEET) !== -1) && Date.now() - GD.selfWriteAt > 4000) gdLoad();
+}, 400);
+});
+}
+}
+
+if (document.readyState === 'loading') {
+document.addEventListener('DOMContentLoaded', boot);
+} else {
+boot();
+}
+})();
+
+
+</script>
+<div id="gdPrintArea"></div>
+</body>
+</html>
